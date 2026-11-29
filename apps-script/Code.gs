@@ -1,0 +1,1028 @@
+/**
+ * Gym Tracker - backend Apps Script.
+ *
+ * Va incollato nell'editor Apps Script del foglio "Scheda allenamento 2.0"
+ * (Estensioni > Apps Script) e pubblicato come applicazione web.
+ * Tutte le richieste devono contenere il token salvato nelle proprietà
+ * dello script (vedi setup()).
+ *
+ * Il foglio resta la fonte di verità. Lo script scrive solo le colonne di dati:
+ * le colonne calcolate (Esercizi C e H:K, Log/Archivio N:O, Dashboard) restano formule.
+ */
+
+const SH = {
+  PROGRAMMA: 'Programma',
+  ESERCIZI: 'Esercizi',
+  LOG: 'Log',
+  SESSIONI: 'Sessioni',
+  ARCHIVIO: 'Archivio', // le righe del Log dei mesi condensati (fase 5), stesse colonne
+  IMPOSTAZIONI: 'Impostazioni',
+};
+// Fuso orario: quello del foglio. Le ore (Inizio, Fine, Ora) sono date del 1899 e vanno lette
+// con lo stesso fuso con cui il foglio le ha scritte, altrimenti si spostano di qualche minuto.
+let TZ_ = null;
+function tz_() {
+  if (!TZ_) TZ_ = ss_().getSpreadsheetTimeZone() || 'Europe/Rome';
+  return TZ_;
+}
+
+// Log e Archivio: A Data, B Ora, C Sessione, D Giorno, E Esercizio, F Serie n°, G Carico (kg), H Rip,
+// I Tipo, J Cedimento, K Note, L ID, M Ordine. N (e1RM) e O (Volume) sono ARRAYFORMULA: non si scrivono.
+const LOG_COLS = 13;
+const L = { DATA: 0, ORA: 1, SESS: 2, GIORNO: 3, ES: 4, N: 5, CARICO: 6, RIP: 7, TIPO: 8, CED: 9, NOTE: 10, ID: 11, ORD: 12 };
+const TIPI = ['normale', 'drop', 'riscaldamento'];
+
+// Programma: A Programma, B Giorno, C Ordine, D Esercizio, E Serie, F Drop set, G Rip min, H Rip max, I Recupero (s), J Note
+const PROG_COLS = 10;
+
+// Esercizi: A Esercizio, B Gruppo (codice), C Gruppo muscolare (formula), D Attrezzo, E Passo (kg),
+// F Monolaterale, G Note, H:K ultima volta e record (formule)
+const ES_COLS = 11;
+
+// Sessioni: A ID, B Data, C Programma, D Giorno, E Inizio, F Fine, G Note
+const SES_COLS = 7;
+
+/* ------------------------------------------------------------------ */
+/* Setup (dall'editor)                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Genera il token di accesso (esegui una volta dall'editor). */
+function setup() {
+  const props = PropertiesService.getScriptProperties();
+  let token = props.getProperty('TOKEN');
+  if (!token) {
+    token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 8);
+    props.setProperty('TOKEN', token);
+  }
+  Logger.log('TOKEN: ' + token);
+  return token;
+}
+
+/** Rigenera il token (invalida quello vecchio sul telefono). */
+function resetToken() {
+  PropertiesService.getScriptProperties().deleteProperty('TOKEN');
+  return setup();
+}
+
+/** Prova rapida dall'editor: stampa programma attivo, esercizi e ultime serie trovate. */
+function test() {
+  const b = bootstrap_();
+  const conUltima = Object.keys(b.ultime).length;
+  Logger.log('Programma attivo: %s. Esercizi: %s (%s con un\'ultima volta). Righe di programma: %s. Giorni: %s',
+    b.impostazioni.programmaAttivo, b.esercizi.length, conUltima, b.programma.length, b.giorni.join(', '));
+}
+
+/* ------------------------------------------------------------------ */
+/* Entry points                                                        */
+/* ------------------------------------------------------------------ */
+
+function doGet(e) {
+  return handle_((e && e.parameter) || {});
+}
+
+function doPost(e) {
+  let body = {};
+  try {
+    body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+  } catch (err) {
+    return json_({ ok: false, error: 'JSON non valido' });
+  }
+  return handle_(body);
+}
+
+function handle_(req) {
+  try {
+    checkToken_(req.token);
+    switch (req.action) {
+      case 'ping':
+        return json_({ ok: true, sheet: ss_().getName(), now: fmtDate_(new Date()) });
+      case 'bootstrap':
+        return json_(Object.assign({ ok: true }, bootstrap_()));
+      // allenamento
+      case 'addSets':
+        return json_({ ok: true, sets: withLock_(() => addSets_(req.sets || [])) });
+      case 'updateSet':
+        return json_({ ok: true, set: withLock_(() => updateSet_(req)) });
+      case 'deleteSet':
+        return json_({ ok: true, deleted: withLock_(() => deleteSet_(req.id)) });
+      case 'saveSession':
+        return json_({ ok: true, session: withLock_(() => saveSession_(req.session || {})) });
+      case 'deleteSession':
+        return json_(Object.assign({ ok: true }, withLock_(() => deleteSession_(req.id))));
+      // storico
+      case 'session':
+        return json_(Object.assign({ ok: true }, session_(req.id)));
+      case 'sessions':
+        return json_(Object.assign({ ok: true }, sessions_(req.limit, req.offset)));
+      case 'history':
+        return json_(Object.assign({ ok: true }, history_(req.esercizio, req.limit)));
+      // programma ed esercizi
+      case 'saveExercise':
+        return json_({ ok: true, esercizio: withLock_(() => saveExercise_(req.vecchioNome, req.esercizio || {})) });
+      case 'deleteExercise':
+        return json_({ ok: true, deleted: withLock_(() => deleteExercise_(req.nome)) });
+      case 'setPasso':
+        return json_({ ok: true, esercizio: withLock_(() => setPasso_(req.nome, req.passo)) });
+      case 'saveProgram':
+        return json_({ ok: true, programma: withLock_(() => saveProgram_(req.programma, req.giorni || {}, req.descrizione)) });
+      case 'setSettings':
+        return json_({ ok: true, impostazioni: withLock_(() => setSettings_(req)) });
+      default:
+        throw new Error('Azione sconosciuta: ' + req.action);
+    }
+  } catch (err) {
+    // retry: errore passeggero (token, foglio occupato): l'app tiene l'operazione in coda e riprova
+    return json_({ ok: false, error: String((err && err.message) || err), retry: Boolean(err && err.retry) });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function ss_() {
+  return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+function sheet_(name) {
+  const s = ss_().getSheetByName(name);
+  if (!s) throw new Error('Scheda mancante: ' + name);
+  return s;
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function checkToken_(token) {
+  const expected = PropertiesService.getScriptProperties().getProperty('TOKEN');
+  if (!expected) throw retry_('Token non configurato: esegui setup() nell\'editor Apps Script');
+  if (!token || String(token) !== expected) throw retry_('Token non valido');
+}
+
+/** Errore passeggero: l'app non scarta l'operazione, la riprova più tardi. */
+function retry_(msg) {
+  const err = new Error(msg);
+  err.retry = true;
+  return err;
+}
+
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+  } catch (err) {
+    throw retry_('Foglio occupato da un\'altra operazione: riprovo più tardi');
+  }
+  try {
+    return fn();
+  } finally {
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+  }
+}
+
+function num_(v) {
+  if (v === '' || v === null || v === undefined) return 0;
+  const n = typeof v === 'number' ? v : Number(String(v).replace(',', '.'));
+  return isFinite(n) ? n : 0;
+}
+
+/** Numero o null se la cella/il campo è vuoto. */
+function numOrNull_(v) {
+  if (v === '' || v === null || v === undefined) return null;
+  const n = typeof v === 'number' ? v : Number(String(v).replace(',', '.'));
+  return isFinite(n) ? n : null;
+}
+
+function round1_(n) {
+  return Math.round(n * 10) / 10;
+}
+
+/** "sì" nel foglio ↔ true nell'app. */
+function si_(v) {
+  if (v === true) return true;
+  return ['sì', 'si', 'x', 'true', '1', 'yes'].indexOf(String(v || '').trim().toLowerCase()) >= 0;
+}
+
+/** Massimale stimato (Epley), come la colonna N del Log. */
+function e1rm_(carico, rip) {
+  return rip > 0 && carico > 0 ? round1_(carico * (1 + rip / 30)) : 0;
+}
+
+/** Chiave per confrontare i nomi: maiuscole, spazi agli estremi e accenti non contano. */
+function key_(name) {
+  return String(name || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Testo da scrivere in una cella: se comincia con = + - @ il foglio lo leggerebbe come formula,
+ * quindi lo forzo a testo con l'apostrofo, che non fa parte del valore e non si vede.
+ */
+function txt_(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
+/** Nome di un esercizio: obbligatorio e mai scambiabile per una formula. */
+function nome_(v) {
+  const s = String(v === null || v === undefined ? '' : v).replace(/\s+/g, ' ').trim();
+  if (!s) throw new Error('Nome mancante');
+  if (/^[=+@]/.test(s)) throw new Error('Il nome non può cominciare con ' + s.charAt(0));
+  return s;
+}
+
+function fmtDate_(d) {
+  return Utilities.formatDate(d, tz_(), 'yyyy-MM-dd');
+}
+
+function parseDate_(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+  if (!m) throw new Error('Data non valida: ' + s);
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+/** Data di una cella come yyyy-MM-dd (anche se scritta a mano come 27/11/2026). */
+function cellDate_(v) {
+  if (v instanceof Date) return fmtDate_(v);
+  if (typeof v === 'string') {
+    const it = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v.trim());
+    if (it) return it[3] + '-' + ('0' + it[2]).slice(-2) + '-' + ('0' + it[1]).slice(-2);
+    return v.trim();
+  }
+  return '';
+}
+
+function cellTime_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, tz_(), 'HH:mm');
+  return String(v || '').trim();
+}
+
+/** Ora "HH:mm" da scrivere: vuota o valida, mai testo libero. */
+function ora_(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  if (!/^\d{1,2}:\d{2}$/.test(s)) throw new Error('Ora non valida: ' + s);
+  return s;
+}
+
+/**
+ * Ultima riga con un valore nella colonna indicata (A di default). Non uso getLastRow():
+ * le formule MAP di Esercizi e le ARRAYFORMULA del Log riempiono la scheda fino in fondo.
+ */
+function lastRow_(sheet, col) {
+  const max = sheet.getMaxRows();
+  if (max < 2) return 1;
+  const v = sheet.getRange(2, col || 1, max - 1, 1).getValues();
+  for (let i = v.length - 1; i >= 0; i--) {
+    if (v[i][0] !== '' && v[i][0] !== null) return i + 2;
+  }
+  return 1;
+}
+
+/**
+ * Si assicura che la scheda arrivi almeno alla riga lastNeeded, lasciando una riga libera in fondo.
+ * Se in fondo c'è già una riga libera inserisco prima di quella, così bande, formati,
+ * convalide e formattazione condizionale si allargano da soli. Se non c'è (scheda piena
+ * fino all'ultima riga) aggiungo in fondo e allargo a mano bande e formattazione condizionale.
+ */
+function ensureRows_(sheet, lastNeeded) {
+  const max = sheet.getMaxRows();
+  if (lastNeeded < max) return;
+  const add = lastNeeded - max + 50;
+  if (lastRow_(sheet) < max) {
+    sheet.insertRowsAfter(max - 1, add);
+    return;
+  }
+  const cols = sheet.getMaxColumns();
+  sheet.insertRowsAfter(max, add);
+  const nuove = sheet.getRange(max + 1, 1, add, cols);
+  sheet.getRange(max, 1, 1, cols).copyTo(nuove, SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+  sheet.getRange(max, 1, 1, cols).copyTo(nuove, SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
+  const allarga = r => (r.getLastRow() === max
+    ? sheet.getRange(r.getRow(), r.getColumn(), max + add - r.getRow() + 1, r.getNumColumns()) : r);
+  sheet.getBandings().forEach(b => b.setRange(allarga(b.getRange())));
+  const regole = sheet.getConditionalFormatRules();
+  if (regole.length) {
+    sheet.setConditionalFormatRules(regole.map(c => c.copy().setRanges(c.getRanges().map(allarga)).build()));
+  }
+}
+
+/** Raggruppa indici ordinati in blocchi contigui: [{ start, len }]. */
+function blocchi_(idx) {
+  const out = [];
+  idx.forEach(i => {
+    const last = out[out.length - 1];
+    if (last && last.start + last.len === i) last.len++;
+    else out.push({ start: i, len: 1 });
+  });
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lettura delle schede                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Impostazioni: A:B valori (B2 programma attivo, B3 recupero), D:E programmi,
+ * G giorni, I:J codici dei gruppi muscolari, L:M passo predefinito per attrezzo.
+ */
+function impostazioni_() {
+  const s = sheet_(SH.IMPOSTAZIONI);
+  const v = s.getRange(1, 1, Math.max(s.getLastRow(), 3), 13).getValues().slice(1);
+  const col = (c, d) => v.filter(r => String(r[c]).trim() !== '').map(r => ({ a: String(r[c]).trim(), b: r[d] }));
+  const gruppi = col(8, 9).map(x => ({ codice: x.a, nome: String(x.b || '').trim() }));
+  const attrezzi = col(11, 12).map(x => ({ nome: x.a, passo: numOrNull_(x.b) }));
+  const gruppoNome = {};
+  gruppi.forEach(g => { gruppoNome[key_(g.codice)] = g.nome; });
+  const passoAttrezzo = {};
+  attrezzi.forEach(a => { passoAttrezzo[key_(a.nome)] = a.passo; });
+  return {
+    sheet: s,
+    programmaAttivo: String(v[0][1] || '').trim(),
+    recupero: num_(v[1][1]) || 120,
+    programmi: col(3, 4).map(x => ({ codice: x.a, descrizione: String(x.b || '').trim() })),
+    giorni: col(6, 6).map(x => x.a),
+    gruppi: gruppi,
+    attrezzi: attrezzi,
+    gruppoNome: gruppoNome,
+    passoAttrezzo: passoAttrezzo,
+  };
+}
+
+function esercizioDaRiga_(r, imp) {
+  const passoProprio = numOrNull_(r[4]);
+  const attrezzo = String(r[3] || '').trim();
+  const def = attrezzo ? imp.passoAttrezzo[key_(attrezzo)] : null;
+  const gruppo = String(r[1] || '').trim();
+  return {
+    nome: String(r[0]).trim(),
+    gruppo: gruppo,
+    gruppoMuscolare: imp.gruppoNome[key_(gruppo)] || '',
+    attrezzo: attrezzo,
+    passo: passoProprio || def || null, // passo effettivo dei pulsanti − / + (null = predefinito dell'app)
+    passoProprio: passoProprio,
+    monolaterale: si_(r[5]),
+    note: String(r[6] || '').trim(),
+    ultimaData: cellDate_(r[7]), // dalla formula H (Log + Archivio)
+  };
+}
+
+function eserciziRows_() {
+  const s = sheet_(SH.ESERCIZI);
+  const last = lastRow_(s);
+  const rows = last > 1 ? s.getRange(2, 1, last - 1, ES_COLS).getValues() : [];
+  return { sheet: s, rows: rows };
+}
+
+function esercizi_(imp) {
+  const e = eserciziRows_();
+  const list = [];
+  const byKey = {};
+  e.rows.forEach((r, i) => {
+    if (!String(r[0]).trim()) return;
+    const ex = esercizioDaRiga_(r, imp);
+    ex.row = i + 2;
+    list.push(ex);
+    byKey[key_(ex.nome)] = ex;
+  });
+  return { sheet: e.sheet, list: list, byKey: byKey };
+}
+
+function rigaProgramma_(r) {
+  return {
+    programma: String(r[0]).trim(),
+    giorno: String(r[1]).trim(),
+    ordine: num_(r[2]),
+    esercizio: String(r[3]).trim(),
+    serie: num_(r[4]) || 3,
+    drop: si_(r[5]),
+    ripMin: numOrNull_(r[6]),
+    ripMax: numOrNull_(r[7]),
+    recupero: numOrNull_(r[8]),
+    note: String(r[9] || '').trim(),
+  };
+}
+
+function programmaRows_() {
+  const s = sheet_(SH.PROGRAMMA);
+  const last = lastRow_(s);
+  const rows = last > 1 ? s.getRange(2, 1, last - 1, PROG_COLS).getValues() : [];
+  return { sheet: s, rows: rows.filter(r => String(r[0]).trim() && String(r[3]).trim()) };
+}
+
+function programma_() {
+  return programmaRows_().rows.map(rigaProgramma_);
+}
+
+function logRows_() {
+  const s = sheet_(SH.LOG);
+  const last = lastRow_(s);
+  return { sheet: s, rows: last > 1 ? s.getRange(2, 1, last - 1, LOG_COLS).getValues() : [] };
+}
+
+/** Archivio: può non esistere ancora (si crea con la condensazione). */
+function archivioRows_() {
+  const s = ss_().getSheetByName(SH.ARCHIVIO);
+  const last = s ? lastRow_(s) : 1;
+  if (last < 2) return { sheet: s, rows: [] };
+  return { sheet: s, rows: s.getRange(2, 1, last - 1, LOG_COLS).getValues() };
+}
+
+function rowToSet_(r) {
+  return {
+    id: String(r[L.ID] || ''),
+    data: cellDate_(r[L.DATA]),
+    ora: cellTime_(r[L.ORA]),
+    sessione: String(r[L.SESS] || ''),
+    giorno: String(r[L.GIORNO] || ''),
+    esercizio: String(r[L.ES] || ''),
+    n: num_(r[L.N]),
+    carico: num_(r[L.CARICO]),
+    rip: num_(r[L.RIP]),
+    tipo: String(r[L.TIPO] || 'normale').trim() || 'normale',
+    cedimento: si_(r[L.CED]),
+    note: String(r[L.NOTE] || ''),
+    ordine: numOrNull_(r[L.ORD]),
+  };
+}
+
+function setToRow_(s) {
+  return [parseDate_(s.data), s.ora, txt_(s.sessione), txt_(s.giorno), txt_(s.esercizio), s.n, s.carico, s.rip,
+    s.tipo, s.cedimento ? 'sì' : '', txt_(s.note), txt_(s.id), s.ordine === null ? '' : s.ordine];
+}
+
+function rowToSession_(r) {
+  return {
+    id: String(r[0] || ''),
+    data: cellDate_(r[1]),
+    programma: String(r[2] || '').trim(),
+    giorno: String(r[3] || '').trim(),
+    inizio: cellTime_(r[4]),
+    fine: cellTime_(r[5]),
+    note: String(r[6] || ''),
+  };
+}
+
+function sessioniRows_() {
+  const s = sheet_(SH.SESSIONI);
+  const last = lastRow_(s);
+  return { sheet: s, rows: last > 1 ? s.getRange(2, 1, last - 1, SES_COLS).getValues() : [] };
+}
+
+/**
+ * Cerca una riga per ID in una colonna senza leggere tutta la scheda.
+ * Restituisce { sheet, rowNum, row } oppure null.
+ */
+function trovaPerId_(s, idCol, nCols, id) {
+  const last = s ? lastRow_(s) : 1;
+  if (last < 2) return null;
+  const cell = s.getRange(2, idCol, last - 1, 1).createTextFinder(String(id)).matchEntireCell(true).findNext();
+  if (!cell) return null;
+  const rowNum = cell.getRow();
+  return { sheet: s, rowNum: rowNum, row: s.getRange(rowNum, 1, 1, nCols).getValues()[0] };
+}
+
+/** La serie con questo ID: prima nel Log, poi nell'Archivio (archiviata = true). */
+function trovaSerie_(id) {
+  if (!id) throw new Error('ID mancante');
+  const d = trovaPerId_(sheet_(SH.LOG), L.ID + 1, LOG_COLS, id);
+  if (d) return d;
+  const a = trovaPerId_(ss_().getSheetByName(SH.ARCHIVIO), L.ID + 1, LOG_COLS, id);
+  if (a) a.archiviata = true;
+  return a;
+}
+
+/* ------------------------------------------------------------------ */
+/* Bootstrap                                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Tutto ciò che serve all'app per aprire la schermata Allenamento:
+ * impostazioni, esercizi, programma e, per ogni esercizio, le serie dell'ultima volta.
+ */
+function bootstrap_() {
+  const imp = impostazioni_();
+  const es = esercizi_(imp);
+  const sessioni = sessioniRows_().rows.map(rowToSession_).filter(s => s.id);
+  return {
+    impostazioni: { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero },
+    programmi: imp.programmi,
+    giorni: imp.giorni,
+    gruppi: imp.gruppi,
+    attrezzi: imp.attrezzi,
+    esercizi: es.list.map(e => { const o = Object.assign({}, e); delete o.row; return o; }),
+    programma: programma_(),
+    ultime: ultime_(es),
+    giorniUltimi: giorniUltimi_(sessioni),
+    sessioniRecenti: sessioni.sort(cmpSessioni_).slice(0, 5),
+    oggi: fmtDate_(new Date()),
+  };
+}
+
+/**
+ * Per ogni esercizio, le serie dell'ultima sessione in cui l'hai fatto:
+ * { chiave: { esercizio, data, sessione, giorno, serie: [...] } }.
+ * Legge il Log; l'Archivio solo per gli esercizi che lì non ci sono ma hanno
+ * un'ultima volta (succede quando torni al programma dell'altro bimestre).
+ */
+function ultime_(es) {
+  const out = {};
+  ultimeDa_(logRows_().rows, out);
+  const mancano = es.list.some(e => e.ultimaData && !out[key_(e.nome)]);
+  if (mancano) {
+    const arch = {};
+    ultimeDa_(archivioRows_().rows, arch);
+    Object.keys(arch).forEach(k => { if (!out[k]) out[k] = arch[k]; });
+  }
+  Object.keys(out).forEach(k => out[k].serie.sort((a, b) => a.n - b.n));
+  return out;
+}
+
+function ultimeDa_(rows, out) {
+  rows.forEach(r => {
+    const nome = String(r[L.ES] || '').trim();
+    if (!nome) return;
+    const k = key_(nome);
+    const s = rowToSet_(r);
+    const cur = out[k];
+    // a parità di data vince la sessione scritta più in basso (la più recente)
+    if (!cur || s.data > cur.data || (s.data === cur.data && s.sessione !== cur.sessione)) {
+      out[k] = { esercizio: nome, data: s.data, sessione: s.sessione, giorno: s.giorno, serie: [s] };
+    } else if (s.data === cur.data && s.sessione === cur.sessione) {
+      cur.serie.push(s);
+    }
+  });
+}
+
+/** Ultima data di ogni giorno, per programma: { A: { 'Pull 1': '2026-11-27' } }. */
+function giorniUltimi_(sessioni) {
+  const out = {};
+  sessioni.forEach(s => {
+    if (!s.programma || !s.giorno || !s.data) return;
+    const p = out[s.programma] = out[s.programma] || {};
+    if (!p[s.giorno] || s.data > p[s.giorno]) p[s.giorno] = s.data;
+  });
+  return out;
+}
+
+/** Sessioni dalla più recente: data, poi ora di inizio. */
+function cmpSessioni_(a, b) {
+  if (a.data !== b.data) return a.data < b.data ? 1 : -1;
+  if (a.inizio !== b.inizio) return a.inizio < b.inizio ? 1 : -1;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Allenamento: serie e sessioni                                       */
+/* ------------------------------------------------------------------ */
+
+/** Controlla e completa una serie arrivata dall'app. */
+function normSet_(s) {
+  if (!s || typeof s !== 'object') throw new Error('Serie non valida');
+  const tipo = String(s.tipo || 'normale').trim().toLowerCase();
+  const set = {
+    id: String(s.id || Utilities.getUuid()),
+    data: cellDate_(s.data) || fmtDate_(new Date()),
+    ora: ora_(s.ora),
+    sessione: String(s.sessione || '').trim(),
+    giorno: String(s.giorno || '').trim(),
+    esercizio: nome_(s.esercizio),
+    n: num_(s.n) || 1,
+    carico: num_(s.carico),
+    rip: num_(s.rip),
+    tipo: TIPI.indexOf(tipo) >= 0 ? tipo : 'normale',
+    cedimento: si_(s.cedimento),
+    note: String(s.note || '').trim(),
+    ordine: numOrNull_(s.ordine),
+  };
+  parseDate_(set.data); // solleva un errore se la data non è valida
+  if (!set.sessione) set.sessione = 'sess-' + set.data + '-' + key_(set.giorno || 'libero').replace(/\s+/g, '');
+  if (set.carico < 0 || set.rip < 0) throw new Error('Carico e ripetizioni non possono essere negativi');
+  return set;
+}
+
+/**
+ * Registra una o più serie. Idempotente sull'ID: un ritentativo dalla coda
+ * offline non crea doppioni. Se la sessione non è ancora in Sessioni la crea.
+ */
+function addSets_(sets) {
+  if (!Array.isArray(sets) || !sets.length) return [];
+  const sheet = sheet_(SH.LOG);
+  const last = lastRow_(sheet);
+  const existing = {};
+  if (last > 1) sheet.getRange(2, L.ID + 1, last - 1, 1).getValues().forEach(r => { if (r[0]) existing[String(r[0])] = true; });
+  const rows = [];
+  const result = [];
+  const nuoveSessioni = {};
+  sets.forEach(x => {
+    const s = normSet_(x);
+    result.push(s);
+    if (existing[s.id]) return; // già salvata
+    existing[s.id] = true;
+    rows.push(setToRow_(s));
+    if (!nuoveSessioni[s.sessione]) {
+      nuoveSessioni[s.sessione] = { id: s.sessione, data: s.data, giorno: s.giorno, inizio: s.ora, programma: x.programma };
+    }
+  });
+  if (rows.length) {
+    const start = last + 1;
+    ensureRows_(sheet, start + rows.length - 1);
+    sheet.getRange(start, 1, rows.length, LOG_COLS).setValues(rows);
+    creaSessioniMancanti_(Object.keys(nuoveSessioni).map(k => nuoveSessioni[k]));
+  }
+  return result;
+}
+
+function creaSessioniMancanti_(list) {
+  if (!list.length) return;
+  const ses = sessioniRows_();
+  const ids = {};
+  ses.rows.forEach(r => { if (r[0]) ids[String(r[0])] = true; });
+  const nuove = list.filter(s => !ids[s.id]);
+  if (!nuove.length) return;
+  const attivo = impostazioni_().programmaAttivo;
+  const rows = nuove.map(s => [txt_(s.id), parseDate_(s.data), txt_(s.programma || attivo), txt_(s.giorno), s.inizio || '', '', '']);
+  const start = lastRow_(ses.sheet) + 1;
+  ensureRows_(ses.sheet, start + rows.length - 1);
+  ses.sheet.getRange(start, 1, rows.length, SES_COLS).setValues(rows);
+}
+
+/**
+ * Crea o aggiorna una sessione: { id, data, programma, giorno, inizio, fine, note }.
+ * I campi non mandati restano com'erano.
+ */
+function saveSession_(s) {
+  const id = String(s.id || '').trim();
+  if (!id) throw new Error('ID della sessione mancante');
+  const ses = sessioniRows_();
+  const i = ses.rows.findIndex(r => String(r[0]) === id);
+  const cur = i >= 0 ? rowToSession_(ses.rows[i])
+    : { id: id, data: fmtDate_(new Date()), programma: impostazioni_().programmaAttivo, giorno: '', inizio: '', fine: '', note: '' };
+  if (s.data !== undefined) { cur.data = cellDate_(s.data); parseDate_(cur.data); }
+  if (s.programma !== undefined) cur.programma = String(s.programma || '').trim();
+  if (s.giorno !== undefined) cur.giorno = String(s.giorno || '').trim();
+  if (s.inizio !== undefined) cur.inizio = ora_(s.inizio);
+  if (s.fine !== undefined) cur.fine = ora_(s.fine);
+  if (s.note !== undefined) cur.note = String(s.note || '').trim();
+  const row = [txt_(cur.id), parseDate_(cur.data), txt_(cur.programma), txt_(cur.giorno), cur.inizio, cur.fine, txt_(cur.note)];
+  let rowNum;
+  if (i >= 0) {
+    rowNum = i + 2;
+  } else {
+    rowNum = lastRow_(ses.sheet) + 1;
+    ensureRows_(ses.sheet, rowNum);
+  }
+  ses.sheet.getRange(rowNum, 1, 1, SES_COLS).setValues([row]);
+  // data o giorno cambiati: li allineo anche sulle serie della sessione nel Log
+  if (i >= 0 && (s.data !== undefined || s.giorno !== undefined)) allineaSerie_(id, cur);
+  return cur;
+}
+
+function allineaSerie_(id, cur) {
+  const log = logRows_();
+  const data = parseDate_(cur.data);
+  log.rows.forEach((r, i) => {
+    if (String(r[L.SESS]) !== id) return;
+    if (cellDate_(r[L.DATA]) === cur.data && String(r[L.GIORNO]) === cur.giorno) return;
+    log.sheet.getRange(i + 2, L.DATA + 1).setValue(data);
+    log.sheet.getRange(i + 2, L.GIORNO + 1).setValue(txt_(cur.giorno));
+  });
+}
+
+/**
+ * Modifica una serie: { id, carico?, rip?, n?, tipo?, cedimento?, note?, ordine?, esercizio? }.
+ * Vale anche per le serie già archiviate.
+ */
+function updateSet_(req) {
+  const v = trovaSerie_(req.id);
+  if (!v) throw new Error('Serie non trovata');
+  const r = v.row;
+  if (req.carico !== undefined) { const c = num_(req.carico); if (c < 0) throw new Error('Carico negativo'); r[L.CARICO] = c; }
+  if (req.rip !== undefined) { const p = num_(req.rip); if (p < 0) throw new Error('Ripetizioni negative'); r[L.RIP] = p; }
+  if (req.n !== undefined) r[L.N] = num_(req.n) || 1;
+  if (req.tipo !== undefined) {
+    const t = String(req.tipo || '').trim().toLowerCase();
+    r[L.TIPO] = TIPI.indexOf(t) >= 0 ? t : 'normale';
+  }
+  if (req.cedimento !== undefined) r[L.CED] = si_(req.cedimento) ? 'sì' : '';
+  if (req.note !== undefined) r[L.NOTE] = String(req.note || '').trim();
+  if (req.ordine !== undefined) r[L.ORD] = numOrNull_(req.ordine) === null ? '' : numOrNull_(req.ordine);
+  if (req.esercizio !== undefined) r[L.ES] = nome_(req.esercizio);
+  // da Sessione (C) a Ordine (M) in una sola scrittura; data e ora restano quelle della cella
+  const out = r.slice(L.SESS, LOG_COLS).map((x, i) => {
+    const c = i + L.SESS;
+    return c === L.SESS || c === L.GIORNO || c === L.ES || c === L.NOTE || c === L.ID ? txt_(x) : x;
+  });
+  v.sheet.getRange(v.rowNum, L.SESS + 1, 1, out.length).setValues([out]);
+  const set = rowToSet_(r);
+  set.archiviata = Boolean(v.archiviata);
+  return set;
+}
+
+function deleteSet_(id) {
+  const v = trovaSerie_(id);
+  if (!v) return false; // già eliminata
+  v.sheet.deleteRow(v.rowNum);
+  return true;
+}
+
+/** Elimina una sessione e tutte le sue serie (Log e Archivio). */
+function deleteSession_(id) {
+  id = String(id || '').trim();
+  if (!id) throw new Error('ID della sessione mancante');
+  let serie = 0;
+  [logRows_(), archivioRows_()].forEach(t => {
+    if (!t.sheet) return;
+    const idx = [];
+    t.rows.forEach((r, i) => { if (String(r[L.SESS]) === id) idx.push(i); });
+    blocchi_(idx).reverse().forEach(b => t.sheet.deleteRows(b.start + 2, b.len));
+    serie += idx.length;
+  });
+  const ses = sessioniRows_();
+  const i = ses.rows.findIndex(r => String(r[0]) === id);
+  if (i >= 0) ses.sheet.deleteRow(i + 2);
+  return { deleted: i >= 0 || serie > 0, serie: serie };
+}
+
+/* ------------------------------------------------------------------ */
+/* Storico                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Una sessione con le sue serie, in ordine di esercizio e di serie. */
+function session_(id) {
+  id = String(id || '').trim();
+  if (!id) throw new Error('ID della sessione mancante');
+  const ses = sessioniRows_().rows.map(rowToSession_).find(s => s.id === id) || null;
+  let rows = logRows_().rows.filter(r => String(r[L.SESS]) === id);
+  if (!rows.length) rows = archivioRows_().rows.filter(r => String(r[L.SESS]) === id);
+  const serie = rows.map(rowToSet_);
+  serie.sort((a, b) => (num_(a.ordine) - num_(b.ordine)) || a.esercizio.localeCompare(b.esercizio) || a.n - b.n);
+  return { session: ses, serie: serie };
+}
+
+/** Riepilogo di un gruppo di serie (le serie di riscaldamento non contano). */
+function riepilogo_(serie) {
+  const valide = serie.filter(s => s.tipo !== 'riscaldamento');
+  const esercizi = [];
+  valide.forEach(s => { if (esercizi.indexOf(s.esercizio) < 0) esercizi.push(s.esercizio); });
+  return {
+    serie: valide.length,
+    esercizi: esercizi,
+    volume: Math.round(valide.reduce((t, s) => t + s.carico * s.rip, 0)),
+  };
+}
+
+/** Elenco delle sessioni dalla più recente, con un riepilogo: { sessioni, totale }. */
+function sessions_(limit, offset) {
+  limit = Math.max(1, Math.min(200, num_(limit) || 30));
+  offset = Math.max(0, num_(offset));
+  const all = sessioniRows_().rows.map(rowToSession_).filter(s => s.id).sort(cmpSessioni_);
+  const page = all.slice(offset, offset + limit);
+  const bySess = {};
+  const raccogli = rows => rows.forEach(r => {
+    const id = String(r[L.SESS] || '');
+    if (id) (bySess[id] = bySess[id] || []).push(rowToSet_(r));
+  });
+  raccogli(logRows_().rows);
+  if (page.some(s => !bySess[s.id])) raccogli(archivioRows_().rows);
+  return {
+    totale: all.length,
+    sessioni: page.map(s => Object.assign({}, s, riepilogo_(bySess[s.id] || []))),
+  };
+}
+
+/**
+ * Storico di un esercizio: le sessioni in cui l'hai fatto (dalla più recente),
+ * con carico massimo, miglior e1RM e volume, più i record di sempre.
+ */
+function history_(esercizio, limit) {
+  const k = key_(esercizio);
+  if (!k) throw new Error('Esercizio mancante');
+  limit = Math.max(1, Math.min(500, num_(limit) || 50));
+  const rows = archivioRows_().rows.concat(logRows_().rows).filter(r => key_(r[L.ES]) === k);
+  const gruppi = {};
+  const ordine = [];
+  rows.forEach(r => {
+    const s = rowToSet_(r);
+    const g = s.sessione || s.data;
+    if (!gruppi[g]) { gruppi[g] = { sessione: s.sessione, data: s.data, giorno: s.giorno, serie: [] }; ordine.push(g); }
+    gruppi[g].serie.push(s);
+  });
+  let recE1rm = null;
+  let recCarico = null;
+  const sessioni = ordine.map(g => {
+    const x = gruppi[g];
+    x.serie.sort((a, b) => a.n - b.n);
+    let maxCarico = 0;
+    let best = 0;
+    let volume = 0;
+    x.serie.forEach(s => {
+      if (s.tipo === 'riscaldamento') return;
+      const e = e1rm_(s.carico, s.rip);
+      volume += s.carico * s.rip;
+      if (s.carico > maxCarico) maxCarico = s.carico;
+      if (e > best) best = e;
+      if (!recE1rm || e > recE1rm.e1rm) recE1rm = { e1rm: e, carico: s.carico, rip: s.rip, data: s.data };
+      if (!recCarico || s.carico > recCarico.carico || (s.carico === recCarico.carico && s.rip > recCarico.rip)) {
+        recCarico = { carico: s.carico, rip: s.rip, data: s.data };
+      }
+    });
+    x.maxCarico = maxCarico;
+    x.e1rm = best;
+    x.volume = Math.round(volume);
+    return x;
+  });
+  sessioni.sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
+  return {
+    esercizio: rows.length ? String(rows[rows.length - 1][L.ES]) : String(esercizio),
+    totaleSessioni: sessioni.length,
+    sessioni: sessioni.slice(0, limit),
+    record: { e1rm: recE1rm, carico: recCarico },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Esercizi                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Crea o modifica un esercizio: { nome, gruppo, attrezzo, passo, monolaterale, note, nuovo }.
+ * Con nuovo = true rifiuta un nome già usato (senza, un nome esistente viene aggiornato).
+ * Con vecchioNome diverso da nome lo rinomina anche in Programma, Log e Archivio
+ * (le serie registrate tengono i loro valori). I campi non mandati restano com'erano.
+ * Scrive solo A:B e D:G: C e H:K sono formule.
+ */
+function saveExercise_(vecchioNome, e) {
+  const imp = impostazioni_();
+  const es = esercizi_(imp);
+  const nome = nome_(e.nome || vecchioNome);
+  const cur = es.byKey[key_(vecchioNome || nome)] || null;
+  if (cur && key_(nome) !== key_(cur.nome) && es.byKey[key_(nome)]) throw new Error('Esiste già un esercizio chiamato ' + nome);
+  if (cur && e.nuovo && !vecchioNome) throw new Error('Esiste già un esercizio chiamato ' + cur.nome);
+  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monolaterale: false, note: '' };
+  const v = {
+    gruppo: e.gruppo !== undefined ? String(e.gruppo || '').trim() : prev.gruppo,
+    attrezzo: e.attrezzo !== undefined ? String(e.attrezzo || '').trim() : prev.attrezzo,
+    passo: e.passo !== undefined ? numOrNull_(e.passo) : prev.passoProprio,
+    monolaterale: e.monolaterale !== undefined ? si_(e.monolaterale) : prev.monolaterale,
+    note: e.note !== undefined ? String(e.note || '').trim() : prev.note,
+  };
+  if (v.passo !== null && v.passo <= 0) v.passo = null;
+  const s = es.sheet;
+  let rowNum;
+  if (cur) {
+    rowNum = cur.row;
+  } else {
+    rowNum = lastRow_(s) + 1;
+    ensureRows_(s, rowNum);
+  }
+  s.getRange(rowNum, 1, 1, 2).setValues([[txt_(nome), txt_(v.gruppo)]]);
+  s.getRange(rowNum, 4, 1, 4).setValues([[txt_(v.attrezzo), v.passo === null ? '' : v.passo, v.monolaterale ? 'sì' : '', txt_(v.note)]]);
+  if (cur && nome !== cur.nome) rinomina_(cur.nome, nome);
+  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monolaterale, v.note, cur ? cur.ultimaData : ''], imp);
+  out.ultimaData = cur ? cur.ultimaData : '';
+  return out;
+}
+
+/** Sostituisce il nome di un esercizio nelle celle che lo contengono per intero. */
+function rinomina_(vecchio, nuovo) {
+  const sostituisci = (s, col) => {
+    const last = s ? lastRow_(s) : 1;
+    if (last < 2) return;
+    s.getRange(2, col, last - 1, 1).createTextFinder(vecchio).matchEntireCell(true).replaceAllWith(nuovo);
+  };
+  sostituisci(sheet_(SH.PROGRAMMA), 4);
+  sostituisci(sheet_(SH.LOG), L.ES + 1);
+  sostituisci(ss_().getSheetByName(SH.ARCHIVIO), L.ES + 1);
+}
+
+/** Elimina un esercizio dal database. Le serie già registrate restano nel Log. */
+function deleteExercise_(nome) {
+  const k = key_(nome);
+  if (!k) throw new Error('Nome mancante');
+  const usi = programma_().filter(p => key_(p.esercizio) === k);
+  if (usi.length) {
+    throw new Error('È ancora nel programma ' + usi[0].programma + ', ' + usi[0].giorno + ': toglilo prima da lì');
+  }
+  const es = esercizi_(impostazioni_());
+  const cur = es.byKey[k];
+  if (!cur) return false; // già eliminato
+  if (es.sheet.getMaxRows() - 1 <= 1) es.sheet.insertRowsAfter(es.sheet.getMaxRows(), 1); // non si può togliere l'ultima riga libera
+  es.sheet.deleteRow(cur.row);
+  return true;
+}
+
+/** Passo dei pulsanti − / + per un esercizio (vuoto = predefinito dell'attrezzo). */
+function setPasso_(nome, passo) {
+  const imp = impostazioni_();
+  const es = esercizi_(imp);
+  const cur = es.byKey[key_(nome)];
+  if (!cur) throw new Error('Esercizio non trovato: ' + nome);
+  let p = numOrNull_(passo);
+  if (p !== null && p <= 0) p = null;
+  es.sheet.getRange(cur.row, 5).setValue(p === null ? '' : p);
+  cur.passoProprio = p;
+  const def = cur.attrezzo ? imp.passoAttrezzo[key_(cur.attrezzo)] : null;
+  cur.passo = p || def || null;
+  delete cur.row;
+  return cur;
+}
+
+/* ------------------------------------------------------------------ */
+/* Programma                                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Sostituisce gli esercizi di uno o più giorni di un programma:
+ * giorni = { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note }, ...] }.
+ * L'ordine è quello della lista. Così un solo comando copre aggiunte, modifiche,
+ * eliminazioni, riordino e spostamenti tra giorni (si mandano entrambi i giorni).
+ * Un programma nuovo viene aggiunto in Impostazioni; un esercizio nuovo in Esercizi.
+ * Restituisce il programma completo, riordinato come nel foglio.
+ */
+function saveProgram_(codice, giorni, descrizione) {
+  codice = String(codice || '').trim();
+  if (!codice) throw new Error('Programma mancante');
+  if (/^[=+\-@]/.test(codice)) throw new Error('Codice del programma non valido');
+  const nomiGiorni = Object.keys(giorni || {});
+  if (!nomiGiorni.length) throw new Error('Nessun giorno da salvare');
+  const imp = impostazioni_();
+
+  // programma nuovo → Impostazioni D:E
+  if (!imp.programmi.some(p => p.codice === codice)) {
+    const r = imp.programmi.length + 2;
+    if (r > imp.sheet.getMaxRows()) imp.sheet.insertRowsAfter(imp.sheet.getMaxRows(), r - imp.sheet.getMaxRows());
+    imp.sheet.getRange(r, 4, 1, 2).setValues([[txt_(codice), txt_(descrizione || '')]]);
+    imp.programmi.push({ codice: codice, descrizione: String(descrizione || '') });
+  }
+
+  // esercizi nuovi → Esercizi (solo il nome; il resto si completa dopo)
+  const es = esercizi_(imp);
+  const nuovi = [];
+  nomiGiorni.forEach(g => (giorni[g] || []).forEach(it => {
+    const n = nome_(it && it.esercizio);
+    if (!es.byKey[key_(n)] && !nuovi.some(x => key_(x) === key_(n))) nuovi.push(n);
+  }));
+  if (nuovi.length) {
+    const start = lastRow_(es.sheet) + 1;
+    ensureRows_(es.sheet, start + nuovi.length - 1);
+    es.sheet.getRange(start, 1, nuovi.length, 1).setValues(nuovi.map(n => [txt_(n)]));
+  }
+  const nomeCanonico = n => (es.byKey[key_(n)] ? es.byKey[key_(n)].nome : nome_(n));
+
+  const p = programmaRows_();
+  const keep = p.rows.filter(r => !(String(r[0]).trim() === codice && nomiGiorni.indexOf(String(r[1]).trim()) >= 0));
+  const add = [];
+  nomiGiorni.forEach(g => (giorni[g] || []).forEach((it, i) => {
+    const serie = num_(it.serie) || 3;
+    const ripMin = numOrNull_(it.ripMin);
+    const ripMax = numOrNull_(it.ripMax);
+    const rec = numOrNull_(it.recupero);
+    add.push([codice, g, i + 1, nomeCanonico(it.esercizio), serie, si_(it.drop) ? 'sì' : '',
+      ripMin === null ? '' : ripMin, ripMax === null ? '' : ripMax, rec === null ? '' : rec, String(it.note || '').trim()]);
+  }));
+  const pIdx = c => { const i = imp.programmi.findIndex(x => x.codice === c); return i < 0 ? 999 : i; };
+  const gIdx = g => { const i = imp.giorni.indexOf(g); return i < 0 ? 999 : i; };
+  const rows = keep.concat(add).map(r => r.slice(0, PROG_COLS));
+  rows.sort((a, b) => (pIdx(String(a[0]).trim()) - pIdx(String(b[0]).trim()))
+    || (gIdx(String(a[1]).trim()) - gIdx(String(b[1]).trim()))
+    || String(a[1]).localeCompare(String(b[1]))
+    || (num_(a[2]) - num_(b[2])));
+  scriviProgramma_(p.sheet, rows);
+  return rows.map(rigaProgramma_);
+}
+
+/** Riscrive la scheda Programma e toglie le righe in più, lasciandone una libera in fondo. */
+function scriviProgramma_(s, rows) {
+  const out = rows.map(r => r.map((v, i) => (i === 0 || i === 1 || i === 3 || i === 9 ? txt_(v) : v)));
+  const oldLast = lastRow_(s);
+  ensureRows_(s, out.length + 2);
+  if (out.length) s.getRange(2, 1, out.length, PROG_COLS).setValues(out);
+  const firstFree = out.length + 2;
+  if (oldLast >= firstFree) s.getRange(firstFree, 1, oldLast - firstFree + 1, PROG_COLS).clearContent();
+  const extra = s.getMaxRows() - firstFree;
+  if (extra > 0) s.deleteRows(firstFree + 1, extra);
+}
+
+/* ------------------------------------------------------------------ */
+/* Impostazioni                                                        */
+/* ------------------------------------------------------------------ */
+
+/** { programmaAttivo?, recupero? } → Impostazioni B2 e B3. */
+function setSettings_(req) {
+  const imp = impostazioni_();
+  if (req.programmaAttivo !== undefined) {
+    const c = String(req.programmaAttivo || '').trim();
+    if (!imp.programmi.some(p => p.codice === c)) throw new Error('Programma sconosciuto: ' + c);
+    imp.sheet.getRange('B2').setValue(c);
+    imp.programmaAttivo = c;
+  }
+  if (req.recupero !== undefined) {
+    const r = num_(req.recupero);
+    if (r <= 0 || r > 1800) throw new Error('Recupero non valido: ' + req.recupero);
+    imp.sheet.getRange('B3').setValue(r);
+    imp.recupero = r;
+  }
+  return { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero };
+}

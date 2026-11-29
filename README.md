@@ -1,0 +1,76 @@
+# Gym Tracker
+
+Web app installabile (PWA) per segnare gli allenamenti in palestra dal telefono, usando come database il foglio Google **Scheda allenamento 2.0**.
+
+- Il foglio resta la fonte di verità: programmi, esercizi, serie e sessioni vivono lì e restano leggibili e modificabili a mano.
+- L'app legge e scrive tramite un piccolo backend Apps Script legato al foglio.
+- Funziona anche offline: le serie vanno in coda e partono appena torna la rete.
+
+Stato: **backend pronto** (fase 2). L'app vera e propria arriva con la fase 3.
+
+## Come è fatto
+
+```
+Telefono (PWA su GitHub Pages)  ──fetch──▶  Apps Script (web app)  ──▶  Google Sheet
+index.html, app.js, sw.js                    apps-script/Code.gs          Scheda allenamento 2.0
+```
+
+| Scheda del foglio | Contenuto |
+|---|---|
+| Dashboard | Programma attivo, ultimo allenamento, ultima volta di ogni giorno e, per ogni esercizio del programma attivo, ultimo carico × rip e record. Solo formule |
+| Programma | Una riga per esercizio: programma (A, B…), giorno, ordine, esercizio, serie, drop set, range di ripetizioni, recupero, note |
+| Esercizi | Database degli esercizi: gruppo, attrezzo, **passo** dei pulsanti − / + (vuoto = quello dell'attrezzo), monolaterale, note. Le colonne C e H:K (gruppo muscolare, ultima volta, record) sono formule |
+| Log | Una riga per serie: data, ora, sessione, giorno, esercizio, n° serie, carico, ripetizioni, tipo (normale / drop / riscaldamento), cedimento, note, ID, ordine. e1RM e volume (N:O) sono calcolati |
+| Sessioni | Una riga per allenamento: ID, data, programma, giorno, inizio, fine, note |
+| Mesi, Archivio | Per la condensazione mensile (fase 5): riepiloghi per esercizio e righe del Log dei mesi chiusi |
+| Impostazioni | Programma attivo e recupero predefinito (celle gialle), elenco programmi e giorni, codici dei gruppi muscolari, passo predefinito per attrezzo |
+| Storico importato | I valori vecchi senza data della scheda originale, solo da consultare |
+
+## Installazione del backend (una volta sola)
+
+1. Apri il foglio **Scheda allenamento 2.0** → menu **Estensioni → Apps Script**.
+2. Sostituisci tutto il contenuto di `Codice.gs` con quello di [`apps-script/Code.gs`](apps-script/Code.gs) (deve esserci una sola copia del codice nel progetto).
+3. Nelle **Impostazioni progetto** (icona ingranaggio) imposta il fuso orario *Europe/Rome*, oppure spunta "Mostra file manifest appsscript.json" e incolla [`apps-script/appsscript.json`](apps-script/appsscript.json).
+4. Torna all'editor, scegli la funzione **`setup`** in alto e premi **Esegui**. Autorizza l'accesso al foglio. Nel log compare `TOKEN: ...`: copialo e tienilo per l'app.
+5. (Facoltativo) Esegui **`test`**: il log mostra programma attivo, numero di esercizi e giorni.
+6. **Esegui il deployment → Nuovo deployment** → tipo **Applicazione web**:
+   - Esegui come: **Me**
+   - Chi ha accesso: **Chiunque**
+7. Copia l'**URL dell'applicazione web** (finisce con `/exec`).
+
+"Chiunque" serve perché il telefono possa chiamare lo script senza login Google; senza il token però lo script risponde solo con un errore.
+
+## Aggiornare il backend
+
+Dopo aver modificato `Code.gs`: **Esegui il deployment → Gestisci deployment → modifica (matita) → Versione: Nuova versione → Esegui il deployment**. L'URL resta lo stesso.
+
+## Cosa sa fare lo script
+
+Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così il browser non fa la richiesta preliminare CORS) e contengono `token` e `action`. La risposta ha sempre `ok`; in caso di errore `error` e `retry` (true = errore passeggero, l'app tiene l'operazione in coda e riprova).
+
+| Azione | Parametri | Cosa fa |
+|---|---|---|
+| `ping` | | Verifica URL e token |
+| `bootstrap` | | Impostazioni, programmi, giorni, gruppi, attrezzi, esercizi, programma completo, **le serie dell'ultima volta per ogni esercizio** (cercate anche nell'Archivio), ultima data di ogni giorno per programma, ultime 5 sessioni |
+| `addSets` | `sets: [{ id, sessione, data, ora, giorno, programma, esercizio, n, carico, rip, tipo, cedimento, note, ordine }]` | Registra le serie. Idempotente sull'`id` (un ritentativo non crea doppioni); crea la sessione in Sessioni se manca |
+| `updateSet` | `id` + campi da cambiare | Modifica una serie, anche archiviata |
+| `deleteSet` | `id` | Elimina una serie (`false` se non c'era più) |
+| `saveSession` | `session: { id, data, programma, giorno, inizio, fine, note }` | Crea o aggiorna una sessione (solo i campi mandati); se cambi data o giorno si aggiornano anche le sue serie |
+| `deleteSession` | `id` | Elimina la sessione e tutte le sue serie |
+| `session` | `id` | Una sessione con le sue serie |
+| `sessions` | `limit`, `offset` | Elenco delle sessioni dalla più recente, con serie, esercizi e volume |
+| `history` | `esercizio`, `limit` | Storico di un esercizio per sessione (carico massimo, miglior e1RM, volume) e record di sempre |
+| `saveExercise` | `vecchioNome?`, `esercizio: { nome, gruppo, attrezzo, passo, monolaterale, note, nuovo }` | Crea o modifica un esercizio. Rinominandolo, il nome cambia anche in Programma, Log e Archivio |
+| `deleteExercise` | `nome` | Elimina un esercizio dal database (rifiuta se è ancora in un programma; le serie registrate restano) |
+| `setPasso` | `nome`, `passo` | Passo dei pulsanti − / + per un esercizio (vuoto = predefinito dell'attrezzo) |
+| `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo |
+| `setSettings` | `programmaAttivo?`, `recupero?` | Cambia programma attivo e recupero predefinito (Impostazioni B2, B3) |
+
+Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K, Log N:O, Dashboard) restano formule. Quando una scheda si allunga, bande e formati si allargano con lei.
+
+## Sicurezza
+
+- Il token sta solo nelle proprietà dello script e nel telefono, mai nel repo. Per cambiarlo esegui `resetToken()` e aggiorna il token nell'app.
+- Il token viaggia nel corpo della richiesta e non compare mai in un indirizzo.
+- Lo script scrive i testi in modo che il foglio non li scambi mai per formule; un nome di esercizio non può cominciare con `=`, `+` o `@`.
+- Il repo è pubblico ma contiene solo codice: nessun dato del foglio.
