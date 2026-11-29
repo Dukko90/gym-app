@@ -6,7 +6,7 @@ Web app installabile (PWA) per segnare gli allenamenti in palestra dal telefono,
 - L'app legge e scrive tramite un piccolo backend Apps Script legato al foglio.
 - Funziona anche offline: le serie vanno in coda e partono appena torna la rete.
 
-Stato: **backend pronto** (fase 2). L'app vera e propria arriva con la fase 3.
+Stato: **app base** (fase 3): schermata Allenamento, Storico essenziale, Impostazioni. Storico completo con grafici e gestione del programma dall'app arriveranno dopo.
 
 ## Come è fatto
 
@@ -25,6 +25,29 @@ index.html, app.js, sw.js                    apps-script/Code.gs          Scheda
 | Mesi, Archivio | Per la condensazione mensile (fase 5): riepiloghi per esercizio e righe del Log dei mesi chiusi |
 | Impostazioni | Programma attivo e recupero predefinito (celle gialle), elenco programmi e giorni, codici dei gruppi muscolari, passo predefinito per attrezzo |
 | Storico importato | I valori vecchi senza data della scheda originale, solo da consultare |
+
+## Pubblicazione dell'app
+
+Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `main`, cartella `/ (root)` → Save. Dopo un minuto l'app è su `https://dukko90.github.io/gym-app/`.
+
+## Sul telefono
+
+1. Apri l'indirizzo con Chrome.
+2. Nella schermata **Impostazioni** incolla URL dello script e token → **Salva e prova**.
+3. Menu del browser → **Aggiungi a schermata Home** / "Installa app".
+
+## Uso
+
+- In cima c'è il **programma attivo**: resta caricato finché non lo cambi (toccandolo, o da Impostazioni). Sotto, i giorni del programma con l'ultima volta che li hai fatti: scegli tu quello di oggi, non c'è nessuna rotazione automatica.
+- Ogni esercizio è una card con le serie previste **già compilate con l'ultima volta**, su sfondo rigato finché non le fai. Le serie dopo una che hai cambiato di carico ripartono dal carico nuovo.
+- **− / +** cambiano carico (passo dell'esercizio, o quello del suo attrezzo: 2,5 kg bilanciere, 2 kg manubri…) e ripetizioni senza aprire la tastiera; toccando il numero lo scrivi a mano (il valore si seleziona, così lo sostituisci).
+- **✓** registra la serie così com'è e fa partire il **recupero** in alto (quello dell'esercizio nella scheda Programma, altrimenti quello predefinito), con vibrazione alla fine. Toccando il timer: − / + 15 s o ferma. Un altro ✓ su una serie fatta la toglie (con Annulla).
+- Toccando il **numero della serie** (o tenendo premuta la riga) scegli normale / drop set / riscaldamento, segni il **cedimento** (pallino rosso) e aggiungi una nota.
+- Sotto il nome: le serie dell'ultima volta (`*` = cedimento) e, se le hai chiuse tutte al massimo del range, il suggerimento **prova … kg**.
+- **✎ cambia** sostituisce un esercizio solo per oggi; **+ Esercizio per oggi** ne aggiunge uno; **+ Serie** aggiunge una riga. Il programma nel foglio non cambia. Da qui puoi anche creare un esercizio nuovo: finisce nella scheda Esercizi.
+- **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo.
+- Il pallino in alto a destra: verde = sincronizzato, giallo = modifiche in coda, rosso = offline. Senza rete le serie restano sul telefono e partono da sole appena torna; una serie non ancora arrivata al foglio ha un puntino giallo accanto al numero.
+- Gli aggiornamenti dell'app arrivano da soli alla prima apertura con la rete; la versione è in fondo alle Impostazioni.
 
 ## Installazione del backend (una volta sola)
 
@@ -74,3 +97,7 @@ Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K
 - Il token viaggia nel corpo della richiesta e non compare mai in un indirizzo.
 - Lo script scrive i testi in modo che il foglio non li scambi mai per formule; un nome di esercizio non può cominciare con `=`, `+` o `@`.
 - Il repo è pubblico ma contiene solo codice: nessun dato del foglio.
+
+## Sviluppo
+
+Nessuna build: sono file statici. Per provarla in locale `python3 -m http.server` nella cartella del repo. A ogni rilascio si incrementano `APP_VERSION` in `app.js` e `VERSION` in `sw.js`.
