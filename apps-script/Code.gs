@@ -125,6 +125,8 @@ function handle_(req) {
         return json_({ ok: true, esercizio: withLock_(() => setPasso_(req.nome, req.passo)) });
       case 'saveProgram':
         return json_({ ok: true, programma: withLock_(() => saveProgram_(req.programma, req.giorni || {}, req.descrizione)) });
+      case 'deleteProgram':
+        return json_({ ok: true, deleted: withLock_(() => deleteProgram_(req.programma)) });
       case 'setSettings':
         return json_({ ok: true, impostazioni: withLock_(() => setSettings_(req)) });
       default:
@@ -946,16 +948,21 @@ function saveProgram_(codice, giorni, descrizione) {
   if (!codice) throw new Error('Programma mancante');
   if (/^[=+\-@]/.test(codice)) throw new Error('Codice del programma non valido');
   const nomiGiorni = Object.keys(giorni || {});
-  if (!nomiGiorni.length) throw new Error('Nessun giorno da salvare');
+  const conDescrizione = descrizione !== undefined && descrizione !== null;
+  if (!nomiGiorni.length && !conDescrizione) throw new Error('Nessun giorno da salvare');
   const imp = impostazioni_();
 
-  // programma nuovo → Impostazioni D:E
-  if (!imp.programmi.some(p => p.codice === codice)) {
+  // programma nuovo → Impostazioni D:E; per uno esistente aggiorno la descrizione, se mandata
+  const iProg = imp.programmi.findIndex(p => p.codice === codice);
+  if (iProg < 0) {
     const r = imp.programmi.length + 2;
     if (r > imp.sheet.getMaxRows()) imp.sheet.insertRowsAfter(imp.sheet.getMaxRows(), r - imp.sheet.getMaxRows());
     imp.sheet.getRange(r, 4, 1, 2).setValues([[txt_(codice), txt_(descrizione || '')]]);
     imp.programmi.push({ codice: codice, descrizione: String(descrizione || '') });
+  } else if (conDescrizione) {
+    imp.sheet.getRange(iProg + 2, 5).setValue(txt_(descrizione));
   }
+  if (!nomiGiorni.length) return programma_();
 
   // esercizi nuovi → Esercizi (solo il nome; il resto si completa dopo)
   const es = esercizi_(imp);
@@ -1003,6 +1010,28 @@ function scriviProgramma_(s, rows) {
   if (oldLast >= firstFree) s.getRange(firstFree, 1, oldLast - firstFree + 1, PROG_COLS).clearContent();
   const extra = s.getMaxRows() - firstFree;
   if (extra > 0) s.deleteRows(firstFree + 1, extra);
+}
+
+/**
+ * Elimina un programma: le sue righe in Programma e la sua riga in Impostazioni D:E.
+ * Non il programma attivo. Le serie e le sessioni già registrate restano.
+ */
+function deleteProgram_(codice) {
+  codice = String(codice || '').trim();
+  if (!codice) throw new Error('Programma mancante');
+  const imp = impostazioni_();
+  if (codice === imp.programmaAttivo) throw new Error('È il programma attivo: prima attivane un altro');
+  const i = imp.programmi.findIndex(p => p.codice === codice);
+  const p = programmaRows_();
+  const keep = p.rows.filter(r => String(r[0]).trim() !== codice);
+  const tolte = p.rows.length - keep.length;
+  if (tolte) scriviProgramma_(p.sheet, keep);
+  if (i < 0) return tolte > 0;
+  // riscrivo l'elenco dei programmi senza buchi
+  const resto = imp.programmi.filter(x => x.codice !== codice).map(x => [txt_(x.codice), txt_(x.descrizione)]);
+  if (resto.length) imp.sheet.getRange(2, 4, resto.length, 2).setValues(resto);
+  imp.sheet.getRange(resto.length + 2, 4, 1, 2).clearContent();
+  return true;
 }
 
 /* ------------------------------------------------------------------ */

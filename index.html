@@ -35,6 +35,15 @@
       </div>
     </section>
 
+    <!-- DATABASE -->
+    <section class="view" id="view-db" hidden>
+      <div class="seg" id="dbSeg">
+        <button data-t="ex" class="on">Esercizi</button>
+        <button data-t="prog">Programmi</button>
+      </div>
+      <div id="dbBody"></div>
+    </section>
+
     <!-- IMPOSTAZIONI -->
     <section class="view" id="view-settings" hidden>
       <div class="card">
@@ -59,7 +68,7 @@
         <label class="field">Recupero predefinito (secondi)
           <input id="setRec" type="text" inputmode="numeric" autocomplete="off">
         </label>
-        <p class="muted small">Il recupero di ogni esercizio, se c'è, si imposta nella scheda Programma del foglio; qui c'è quello usato per tutti gli altri.</p>
+        <p class="muted small">Il recupero di ogni esercizio, se c'è, si imposta in Database → Programmi; qui c'è quello usato per tutti gli altri.</p>
         <button class="btn" id="setSave">Salva</button>
       </div>
       <div class="card">
@@ -74,6 +83,7 @@
   <nav class="tabbar">
     <button data-view="workout" class="on"><span class="ti"><svg class="ti-svg" viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="12" x2="18" y2="12"/><rect x="3" y="8" width="3" height="8" rx="1"/><rect x="18" y="8" width="3" height="8" rx="1"/><line x1="1.5" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="22.5" y2="12"/></svg></span>Allenamento</button>
     <button data-view="history"><span class="ti"><svg class="ti-svg" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3,18 9,12 13,15 21,6"/><polyline points="15,6 21,6 21,12"/></svg></span>Storico</button>
+    <button data-view="db"><span class="ti">&#9776;</span>Database</button>
     <button data-view="settings"><span class="ti">&#9881;</span>Impostazioni</button>
   </nav>
 

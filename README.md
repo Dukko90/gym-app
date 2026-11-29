@@ -46,6 +46,8 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 - Sotto il nome: le serie dell'ultima volta (`*` = cedimento) e, se le hai chiuse tutte al massimo del range, il suggerimento **prova … kg**.
 - **✎ cambia** sostituisce un esercizio solo per oggi; **+ Esercizio per oggi** ne aggiunge uno; **+ Serie** aggiunge una riga. Il programma nel foglio non cambia. Da qui puoi anche creare un esercizio nuovo: finisce nella scheda Esercizi.
 - **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo.
+- Nella scheda **Database**, sezione **Esercizi**: cerca per nome, filtra per gruppo muscolare, tocca un esercizio per cambiare nome, gruppo, attrezzo, passo, monolaterale e note. Rinominandolo, il nome cambia anche nei programmi e nelle serie già registrate. Un esercizio si elimina solo se non è in nessun programma.
+- Sezione **Programmi**: ogni programma con i suoi giorni. Toccando un giorno vedi i suoi esercizi: tocca un esercizio per serie, drop set, range, recupero, note, per sostituirlo, spostarlo in un altro giorno o toglierlo; tienilo premuto e trascinalo per cambiare l'ordine. **✎ modifica** cambia descrizione, rende attivo o elimina il programma (non quello attivo); **+ Programma** ne crea uno nuovo, vuoto o copiato da un altro.
 - Il pallino in alto a destra: verde = sincronizzato, giallo = modifiche in coda, rosso = offline. Senza rete le serie restano sul telefono e partono da sole appena torna; una serie non ancora arrivata al foglio ha un puntino giallo accanto al numero.
 - Gli aggiornamenti dell'app arrivano da soli alla prima apertura con la rete; la versione è in fondo alle Impostazioni.
 
@@ -86,7 +88,8 @@ Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così i
 | `saveExercise` | `vecchioNome?`, `esercizio: { nome, gruppo, attrezzo, passo, monolaterale, note, nuovo }` | Crea o modifica un esercizio. Rinominandolo, il nome cambia anche in Programma, Log e Archivio |
 | `deleteExercise` | `nome` | Elimina un esercizio dal database (rifiuta se è ancora in un programma; le serie registrate restano) |
 | `setPasso` | `nome`, `passo` | Passo dei pulsanti − / + per un esercizio (vuoto = predefinito dell'attrezzo) |
-| `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo |
+| `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo. Con la sola `descrizione` cambia la descrizione |
+| `deleteProgram` | `programma` | Elimina un programma e i suoi esercizi (rifiuta quello attivo) |
 | `setSettings` | `programmaAttivo?`, `recupero?` | Cambia programma attivo e recupero predefinito (Impostazioni B2, B3) |
 
 Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K, Log N:O, Dashboard) restano formule. Quando una scheda si allunga, bande e formati si allargano con lei.

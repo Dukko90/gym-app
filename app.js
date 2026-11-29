@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-29.1';
+const APP_VERSION = '2026-11-29.2';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -39,6 +39,8 @@ const state = {
   recent: store.get('recent', null), // ultime sessioni (Storico)
   timer: store.get('timer', null),   // recupero: { end, total, label }
   view: 'workout',
+  dbTab: store.get('dbTab', 'ex'), // Database: 'ex' esercizi, 'prog' programmi
+  dbCat: '',
   inflight: null,
   syncing: false,
   loading: false,
@@ -189,6 +191,16 @@ function queue(op) {
     const prev = state.outbox.find(o => free(o) && o.type === 'session' && o.session.id === op.session.id);
     if (prev) { Object.assign(prev.session, op.session); saveOutbox(); return; }
   }
+  if (op.type === 'program') {
+    // conta solo l'ultima versione di ogni giorno dello stesso programma
+    const prev = state.outbox.find(o => free(o) && o.type === 'program' && o.programma === op.programma);
+    if (prev) {
+      Object.assign(prev.giorni, op.giorni);
+      if (op.descrizione !== undefined) prev.descrizione = op.descrizione;
+      saveOutbox();
+      return;
+    }
+  }
   if (op.type === 'settings') {
     const prev = state.outbox.find(o => free(o) && o.type === 'settings');
     if (prev) { Object.assign(prev.patch, op.patch); saveOutbox(); return; }
@@ -218,7 +230,10 @@ async function flush() {
         else if (op.type === 'delete') await api('deleteSet', { id: op.id });
         else if (op.type === 'session') await api('saveSession', { session: op.session });
         else if (op.type === 'settings') await api('setSettings', op.patch);
-        else if (op.type === 'exercise') await api('saveExercise', { esercizio: op.esercizio });
+        else if (op.type === 'exercise') await api('saveExercise', { vecchioNome: op.vecchioNome, esercizio: op.esercizio });
+        else if (op.type === 'deleteExercise') await api('deleteExercise', { nome: op.nome });
+        else if (op.type === 'program') await api('saveProgram', { programma: op.programma, giorni: op.giorni, descrizione: op.descrizione });
+        else if (op.type === 'deleteProgram') await api('deleteProgram', { programma: op.programma });
         if (op.type === 'add') batch.forEach(o => { const s = state.sets.find(x => x.id === o.set.id); if (s) s.synced = true; });
         done(batch);
         store.set('sets', state.sets);
@@ -226,7 +241,8 @@ async function flush() {
         if (err instanceof ServerError && !err.retry) {
           // il foglio ha rifiutato l'operazione: la scarto per non bloccare la coda
           done(batch);
-          if (!(op.type === 'update' && /non trovata/i.test(err.message))) toast('Non salvato nel foglio: ' + err.message);
+          if (/sconosciuta/i.test(err.message)) toast('Per salvare questa modifica serve la nuova versione dello script (Gestisci deployment, Nuova versione)');
+          else if (!(op.type === 'update' && /non trovata/i.test(err.message))) toast('Non salvato nel foglio: ' + err.message);
         } else {
           // rete assente o errore passeggero: resta in coda e riparte da sola
           if (err instanceof ServerError) toast('Sincronizzazione in pausa: ' + err.message);
@@ -529,6 +545,7 @@ function openTimer() {
 function render() {
   if (state.view === 'workout') renderWorkout();
   if (state.view === 'history') renderHistory();
+  if (state.view === 'db') renderDb();
   if (state.view === 'settings') renderSettings();
   updateSyncDot();
   const cur = state.cur;
@@ -711,7 +728,8 @@ function markPending(el, row) {
 /** Toccando il campo il valore si seleziona tutto, così scrivendo lo sostituisci. */
 function selectOnFocus(input) {
   let fresh = false;
-  input.addEventListener('focus', () => { fresh = true; input.select(); setTimeout(() => input.select(), 0); });
+  // la seconda selezione serve su Android; solo se il campo ha ancora il fuoco, perché select() lo riprenderebbe
+  input.addEventListener('focus', () => { fresh = true; input.select(); setTimeout(() => { if (document.activeElement === input) input.select(); }, 0); });
   // il rilascio del dito sposterebbe il cursore e toglierebbe la selezione
   input.addEventListener('mouseup', e => { if (fresh) e.preventDefault(); fresh = false; });
   input.addEventListener('blur', () => { fresh = false; });
@@ -849,11 +867,22 @@ function openSetSheet(s, row) {
 
 /** Scelta di un esercizio: per cambiarne uno solo per oggi (s) o aggiungerne uno (s = null). */
 function openExercisePicker(s) {
-  const titolo = s ? `Cambia ${s.nome}` : 'Aggiungi un esercizio';
+  const restore = s && s.orig && s.nome !== s.orig;
+  openPicker({
+    title: s ? `Cambia ${s.nome}` : 'Aggiungi un esercizio',
+    sub: "Vale solo per l'allenamento di oggi: il programma non cambia.",
+    top: restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : '',
+    onPick: nome => { pickExercise(s, nome); closeSheet(); },
+    onMount: body => { const r = $('#exRestore', body); if (r) r.onclick = () => { pickExercise(s, s.orig); closeSheet(); }; },
+  });
+}
+
+/** Elenco degli esercizi con ricerca; "+ Nuovo esercizio" lo crea anche nella scheda Esercizi. */
+function openPicker({ title, sub = '', top = '', onPick, onMount }) {
   openSheet(`
-    <h2>${esc(titolo)}</h2>
-    <p class="sheet-sub">Vale solo per l'allenamento di oggi: il programma non cambia.</p>
-    ${s && s.orig && s.nome !== s.orig ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : ''}
+    <h2>${esc(title)}</h2>
+    ${sub ? `<p class="sheet-sub">${esc(sub)}</p>` : ''}
+    ${top}
     <input class="search" id="exQ" type="search" placeholder="Cerca esercizio o gruppo muscolare" autocomplete="off">
     <div class="pick-list" id="exList"></div>
   `, body => {
@@ -875,20 +904,15 @@ function openExercisePicker(s) {
           if (b.dataset.new) {
             nome = q.value.trim().replace(/\s+/g, ' ');
             if (/^[=+@]/.test(nome)) { toast('Il nome non può cominciare con ' + nome[0]); return; }
-            boot().esercizi.push({ nome, gruppo: '', gruppoMuscolare: '', attrezzo: '', passo: null, passoProprio: null, monolaterale: false, note: '', ultimaData: '' });
-            saveBoot();
-            queue({ type: 'exercise', esercizio: { nome, nuovo: true } });
-            flush();
+            addExerciseLocal({ nome });
           }
-          pickExercise(s, nome);
-          closeSheet();
+          onPick(nome);
         };
       });
     };
     q.oninput = draw;
     draw();
-    const r = $('#exRestore', body);
-    if (r) r.onclick = () => { pickExercise(s, s.orig); closeSheet(); };
+    if (onMount) onMount(body);
   });
 }
 
@@ -932,6 +956,503 @@ function setActiveProgram(c) {
   toast('Programma attivo: ' + c);
   render();
   flush();
+}
+
+/* ------------------------------------------------------------------ */
+/* Database: esercizi e programmi                                      */
+/* ------------------------------------------------------------------ */
+
+function gruppoNome(code) { const g = (boot().gruppi || []).find(x => norm(x.codice) === norm(code)); return g ? g.nome : ''; }
+function passoAttrezzo(attrezzo) { const a = (boot().attrezzi || []).find(x => norm(x.nome) === norm(attrezzo)); return a ? a.passo : null; }
+/** Completa i campi calcolati di un esercizio come fa lo script (gruppo muscolare, passo effettivo). */
+function fillExercise(e) {
+  e.gruppoMuscolare = gruppoNome(e.gruppo);
+  e.passo = e.passoProprio || passoAttrezzo(e.attrezzo) || null;
+  return e;
+}
+function validName(nome, old = null) {
+  if (!nome) { toast('Scrivi il nome'); return false; }
+  if (/^[=+@]/.test(nome)) { toast('Il nome non può cominciare con ' + nome[0]); return false; }
+  if (boot().esercizi.some(e => norm(e.nome) === norm(nome) && (!old || norm(old) !== norm(nome)))) { toast('Esiste già un esercizio chiamato ' + nome); return false; }
+  return true;
+}
+
+/** Nuovo esercizio: subito sul telefono, poi nel foglio. */
+function addExerciseLocal(f) {
+  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monolaterale: Boolean(f.monolaterale), note: f.note || '', ultimaData: '' });
+  boot().esercizi.push(e);
+  saveBoot();
+  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monolaterale: e.monolaterale, note: e.note, nuovo: true } });
+  flush();
+  return e;
+}
+
+/** Dove è usato un esercizio: [{ programma, giorno }]. */
+function usageOf(nome) {
+  return boot().programma.filter(p => norm(p.esercizio) === norm(nome)).map(p => ({ programma: p.programma, giorno: p.giorno }));
+}
+
+/** Rinomina sul telefono (programma, ultime volte, allenamento in corso); lo script fa lo stesso nel foglio. */
+function renameLocal(old, nuovo) {
+  const b = boot();
+  b.programma.forEach(p => { if (norm(p.esercizio) === norm(old)) p.esercizio = nuovo; });
+  const ko = norm(old), kn = norm(nuovo);
+  if (b.ultime[ko]) { b.ultime[kn] = { ...b.ultime[ko], esercizio: nuovo }; if (ko !== kn) delete b.ultime[ko]; }
+  state.sets.forEach(s => { if (norm(s.esercizio) === ko) s.esercizio = nuovo; });
+  const cur = state.cur;
+  if (cur) {
+    Object.keys(cur.swaps).forEach(k => { if (norm(cur.swaps[k]) === ko) cur.swaps[k] = nuovo; });
+    cur.extra = cur.extra.map(n => (norm(n) === ko ? nuovo : n));
+    if (cur.ultime[ko]) { cur.ultime[kn] = cur.ultime[ko]; if (ko !== kn) delete cur.ultime[ko]; }
+  }
+  saveCur();
+}
+
+function renderDb() {
+  $$('#dbSeg button').forEach(b => b.classList.toggle('on', b.dataset.t === state.dbTab));
+  const box = $('#dbBody');
+  if (!state.boot) { box.innerHTML = `<div class="card"><p class="muted">${configured() ? 'Carico i dati dal foglio…' : 'Prima collega lo script nelle Impostazioni.'}</p></div>`; return; }
+  if (state.dbTab === 'prog') { renderDbPrograms(); return; }
+  if (!$('#dbQ')) {
+    box.innerHTML = `<div class="card">
+        <button class="btn ghost" id="dbNewEx">+ Esercizio</button>
+        <input class="search" id="dbQ" type="search" placeholder="Cerca esercizio" autocomplete="off">
+        <div class="chips db-cats" id="dbCats"></div>
+      </div>
+      <p class="muted small db-count" id="dbCount"></p>
+      <div class="card list" id="dbList"></div>`;
+    $('#dbQ').oninput = () => renderDbExList();
+    $('#dbNewEx').onclick = () => openExerciseEdit(null, { nome: $('#dbQ').value.trim() });
+  }
+  renderDbExList();
+}
+
+function renderDbExList() {
+  const b = boot();
+  const used = new Set(b.esercizi.map(e => e.gruppoMuscolare).filter(Boolean));
+  const cats = (b.gruppi || []).map(g => g.nome).filter(n => used.has(n));
+  if (state.dbCat && !cats.includes(state.dbCat) && state.dbCat !== '?') state.dbCat = '';
+  const senza = b.esercizi.some(e => !e.gruppoMuscolare);
+  $('#dbCats').innerHTML = [['', 'Tutti'], ...cats.map(c => [c, c]), ...(senza ? [['?', 'Senza gruppo']] : [])]
+    .map(([v, l]) => `<button class="chip${state.dbCat === v ? ' on' : ''}" data-c="${esc(v)}">${esc(l)}</button>`).join('');
+  $$('#dbCats .chip').forEach(c => { c.onclick = () => { state.dbCat = c.dataset.c; renderDbExList(); }; });
+  const words = norm($('#dbQ').value).split(' ').filter(Boolean);
+  const list = b.esercizi
+    .filter(e => !state.dbCat || (state.dbCat === '?' ? !e.gruppoMuscolare : e.gruppoMuscolare === state.dbCat))
+    .filter(e => words.every(w => norm(e.nome + ' ' + e.gruppoMuscolare + ' ' + e.attrezzo).includes(w)))
+    .sort((x, y) => x.nome.localeCompare(y.nome, 'it'));
+  $('#dbCount').textContent = `${list.length} ${list.length === 1 ? 'esercizio' : 'esercizi'}`;
+  $('#dbList').innerHTML = list.map(e => {
+    const meta = [e.gruppoMuscolare, e.attrezzo, e.passo ? `passo ${fmtN(e.passo)} kg` : '', e.monolaterale ? 'monolaterale' : ''].filter(Boolean).join(' · ');
+    const n = usageOf(e.nome).length;
+    return `<button class="li db-item" data-n="${esc(e.nome)}">
+      <span class="nm"><div>${esc(e.nome)}</div><div class="meta">${esc(meta || 'da completare')}</div></span>
+      <span class="meta right">${n ? `in ${n} ${n === 1 ? 'giorno' : 'giorni'}` : 'non usato'}<br>${e.ultimaData ? esc(relDay(e.ultimaData)) : ''}</span></button>`;
+  }).join('') || '<p class="muted">Nessun esercizio trovato.</p>';
+  $$('#dbList .db-item').forEach(el => { el.onclick = () => openExerciseEdit(exOf(el.dataset.n)); });
+}
+
+/** Scheda di un esercizio: nuovo (ex = null) o da modificare. */
+function openExerciseEdit(ex, pre = {}) {
+  const b = boot();
+  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monolaterale: false, note: '' };
+  const usi = ex ? usageOf(ex.nome) : [];
+  const attrezzi = (b.attrezzi || []).map(a => a.nome);
+  if (e.attrezzo && !attrezzi.some(a => norm(a) === norm(e.attrezzo))) attrezzi.push(e.attrezzo);
+  const def = passoAttrezzo(e.attrezzo);
+  openSheet(`
+    <h2>${ex ? esc(ex.nome) : 'Nuovo esercizio'}</h2>
+    ${ex ? `<p class="sheet-sub">${usi.length ? 'Nel programma: ' + esc(usi.map(u => `${u.programma} · ${u.giorno}`).join(', ')) : 'Non è in nessun programma'}${ex.ultimaData ? ' · ultima volta ' + esc(relDay(ex.ultimaData)) : ''}</p>` : ''}
+    <label class="field">Nome
+      <input id="eeNome" type="text" autocomplete="off" value="${esc(e.nome)}">
+    </label>
+    <div class="grid2">
+      <label class="field">Gruppo muscolare
+        <select id="eeGruppo"><option value="">—</option>${(b.gruppi || []).map(g => `<option value="${esc(g.codice)}"${norm(g.codice) === norm(e.gruppo) ? ' selected' : ''}>${esc(g.nome)}</option>`).join('')}</select>
+      </label>
+      <label class="field">Attrezzo
+        <select id="eeAttr"><option value="">—</option>${attrezzi.map(a => `<option${norm(a) === norm(e.attrezzo) ? ' selected' : ''}>${esc(a)}</option>`).join('')}</select>
+      </label>
+    </div>
+    <label class="field">Passo − / + del carico (kg)
+      <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
+    </label>
+    <div class="opt-row"><button class="toggle blue${e.monolaterale ? ' on' : ''}" id="eeMono">Monolaterale</button></div>
+    <label class="field">Note
+      <input id="eeNote" type="text" autocomplete="off" value="${esc(e.note || '')}">
+    </label>
+    <button class="btn" id="eeSave">${ex ? 'Salva' : 'Crea esercizio'}</button>
+    ${ex ? '<div style="height:10px"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
+  `, body => {
+    $('#eeMono', body).onclick = ev => ev.currentTarget.classList.toggle('on');
+    $('#eeAttr', body).onchange = () => {
+      const d = passoAttrezzo($('#eeAttr', body).value);
+      $('#eePasso', body).placeholder = d ? 'predefinito dell\'attrezzo: ' + fmtN(d) : 'predefinito: ' + fmtN(PASSO_DEF);
+    };
+    selectOnFocus($('#eePasso', body));
+    $('#eeSave', body).onclick = () => {
+      const nome = $('#eeNome', body).value.trim().replace(/\s+/g, ' ');
+      if (!validName(nome, ex && ex.nome)) return;
+      const passo = numIn($('#eePasso', body).value);
+      const f = {
+        nome, gruppo: $('#eeGruppo', body).value, attrezzo: $('#eeAttr', body).value,
+        passoProprio: passo > 0 ? rq(passo) : null, monolaterale: $('#eeMono', body).classList.contains('on'), note: $('#eeNote', body).value.trim(),
+      };
+      if (!ex) {
+        addExerciseLocal(f);
+        toast('Esercizio creato');
+      } else {
+        const old = ex.nome;
+        Object.assign(ex, f);
+        fillExercise(ex);
+        if (old !== nome) renameLocal(old, nome);
+        saveBoot();
+        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monolaterale: f.monolaterale, note: f.note } });
+        flush();
+        toast('Esercizio salvato');
+      }
+      closeSheet();
+      render();
+    };
+    const del = $('#eeDel', body);
+    if (del) del.onclick = () => {
+      if (usi.length) { toast(`È ancora in ${usi[0].programma} · ${usi[0].giorno}: toglilo prima dal programma`); return; }
+      openSheet(`<h2>Eliminare ${esc(ex.nome)}?</h2>
+        <p class="confirm-text">Sparisce dalla scheda Esercizi. Le serie già registrate restano nel Log e nello storico.</p>
+        <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn danger" id="cYes">Elimina</button></div>`, b2 => {
+        $('#cNo', b2).onclick = () => openExerciseEdit(ex);
+        $('#cYes', b2).onclick = () => {
+          boot().esercizi = boot().esercizi.filter(x => x !== ex);
+          saveBoot();
+          queue({ type: 'deleteExercise', nome: ex.nome });
+          flush();
+          closeSheet();
+          toast('Esercizio eliminato');
+          render();
+        };
+      });
+    };
+  });
+}
+
+/* Programmi */
+
+function itemOf(p) {
+  return { esercizio: p.esercizio, serie: p.serie, drop: p.drop, ripMin: p.ripMin, ripMax: p.ripMax, recupero: p.recupero, note: p.note || '' };
+}
+function rangeTxt(p) {
+  return p.ripMin && p.ripMax ? (p.ripMin === p.ripMax ? p.ripMin : `${p.ripMin}-${p.ripMax}`) : (p.ripMax || p.ripMin || '');
+}
+function rowMeta(p) {
+  const r = rangeTxt(p);
+  return [`${p.serie || 3}${p.drop ? ' + drop' : ''}${r ? ' × ' + r : ''}`, p.recupero ? 'rec ' + fmtSec(p.recupero) : '', p.note || ''].filter(Boolean).join(' · ');
+}
+
+/** Salva un giorno: subito sul telefono, poi nel foglio (sostituisce tutti gli esercizi di quel giorno). */
+function saveDays(programma, giorni) {
+  const b = boot();
+  Object.entries(giorni).forEach(([g, items]) => {
+    b.programma = b.programma.filter(p => !(p.programma === programma && p.giorno === g))
+      .concat(items.map((it, i) => ({ programma, giorno: g, ordine: i + 1, ...itemOf(it) })));
+  });
+  saveBoot();
+  queue({ type: 'program', programma, giorni: Object.fromEntries(Object.entries(giorni).map(([g, items]) => [g, items.map(itemOf)])) });
+  flush();
+}
+
+function renderDbPrograms() {
+  const b = boot();
+  const att = activeProgram();
+  $('#dbBody').innerHTML = `<div class="card"><button class="btn ghost" id="dbNewProg">+ Programma</button></div>`
+    + b.programmi.map(p => `<div class="card prog-card" data-p="${esc(p.codice)}">
+      <div class="pc-head">
+        <h3>${esc(p.codice)}</h3>${p.codice === att ? '<span class="badge">attivo</span>' : ''}
+        <span class="pc-desc">${esc(p.descrizione || '')}</span>
+        <button class="pill" data-act="edit">✎ modifica</button>
+      </div>
+      ${b.giorni.map(g => {
+        const plan = planOf(p.codice, g);
+        return `<button class="li day-row" data-g="${esc(g)}"><span class="nm"><div><b>${esc(g)}</b></div>
+          <div class="meta">${plan.length ? esc(plan.map(x => x.esercizio).join(' · ')) : 'Vuoto: tocca per aggiungere esercizi'}</div></span><span class="chev">›</span></button>`;
+      }).join('')}
+    </div>`).join('');
+  $('#dbNewProg').onclick = () => openNewProgram();
+  $$('#dbBody .prog-card').forEach(card => {
+    const codice = card.dataset.p;
+    $('[data-act="edit"]', card).onclick = () => openProgramEdit(codice);
+    $$('.day-row', card).forEach(r => { r.onclick = () => openDayEditor(codice, r.dataset.g); });
+  });
+}
+
+/** Esercizi di un giorno: tocca per modificare, tieni premuto e trascina per riordinare. */
+function openDayEditor(programma, giorno) {
+  const items = planOf(programma, giorno).map(itemOf);
+  openSheet(`
+    <h2>${esc(programma)} · ${esc(giorno)}</h2>
+    <p class="sheet-sub">Tocca un esercizio per modificarlo · tienilo premuto e trascinalo per cambiare l'ordine</p>
+    <div class="de-list" id="deList">${items.map((it, i) => `<div class="de-row" data-i="${i}" role="button" tabindex="0">
+      <span class="de-n">${i + 1}</span><span class="nm"><div>${esc(it.esercizio)}</div><div class="meta">${esc(rowMeta(it))}</div></span><span class="chev">›</span></div>`).join('')
+      || '<p class="muted">Nessun esercizio in questo giorno.</p>'}</div>
+    <button class="btn ghost" id="deAdd">+ Esercizio</button>
+  `, body => {
+    $$('.de-row', body).forEach(r => {
+      r.onclick = () => { if (!deDrag.justDropped) openRowEditor(programma, giorno, Number(r.dataset.i)); };
+    });
+    const stopDrag = setupListDrag($('#deList', body), '.de-row', order => {
+      saveDays(programma, { [giorno]: order.map(i => items[i]) });
+      setTimeout(() => openDayEditor(programma, giorno), 0);
+    });
+    $('#deAdd', body).onclick = () => openPicker({
+      title: `Aggiungi a ${programma} · ${giorno}`,
+      onPick: nome => {
+        if (items.some(it => norm(it.esercizio) === norm(nome))) { toast(`${nome} c'è già in questo giorno`); return; }
+        const last = items[items.length - 1];
+        items.push({ esercizio: nome, serie: 3, drop: false, ripMin: last ? last.ripMin : 8, ripMax: last ? last.ripMax : 12, recupero: null, note: '' });
+        saveDays(programma, { [giorno]: items });
+        openRowEditor(programma, giorno, items.length - 1);
+      },
+    });
+    return () => { stopDrag(); if (state.view === 'db') setTimeout(render, 0); };
+  });
+}
+
+/** Un esercizio del programma: serie, drop set, range, recupero, note; cambia, sposta o togli. */
+function openRowEditor(programma, giorno, i) {
+  const items = planOf(programma, giorno).map(itemOf);
+  const it = items[i];
+  if (!it) { openDayEditor(programma, giorno); return; }
+  const altri = boot().giorni.filter(g => g !== giorno);
+  const numField = (id, label, v, ph = '') => `<label class="field">${label}
+    <input id="${id}" type="text" inputmode="numeric" autocomplete="off" value="${v === null || v === undefined ? '' : v}" placeholder="${ph}"></label>`;
+  openSheet(`
+    <div class="sheet-head"><h2>${esc(it.esercizio)}</h2><button class="pill" id="reSwap">✎ cambia</button></div>
+    <p class="sheet-sub">${esc(programma)} · ${esc(giorno)} · posizione ${i + 1}</p>
+    <div class="qty-line"><span>Serie</span>
+      <button class="qb" data-d="-1">−</button><b id="reSerie">${it.serie}</b><button class="qb" data-d="1">+</button>
+      <button class="toggle blue${it.drop ? ' on' : ''}" id="reDrop">+ drop set</button></div>
+    <div class="grid3">
+      ${numField('reMin', 'Rip min', it.ripMin)}
+      ${numField('reMax', 'Rip max', it.ripMax)}
+      ${numField('reRec', 'Recupero (s)', it.recupero, String(recuperoDef()))}
+    </div>
+    <label class="field">Note
+      <input id="reNote" type="text" autocomplete="off" value="${esc(it.note || '')}" placeholder="es. sali, fai 80">
+    </label>
+    <label class="field">Sposta in un altro giorno
+      <select id="reMove"><option value="">— resta in ${esc(giorno)} —</option>${altri.map(g => `<option>${esc(g)}</option>`).join('')}</select>
+    </label>
+    <button class="btn" id="reDone">Fatto</button>
+    <div style="height:10px"></div>
+    <button class="btn danger" id="reDel">Togli da ${esc(giorno)}</button>
+  `, body => {
+    let serie = it.serie;
+    ['#reMin', '#reMax', '#reRec'].forEach(id => selectOnFocus($(id, body)));
+    $$('.qty-line .qb', body).forEach(b => {
+      b.addEventListener('pointerdown', e => e.preventDefault());
+      b.onclick = () => { serie = Math.max(1, Math.min(10, serie + Number(b.dataset.d))); $('#reSerie', body).textContent = serie; };
+    });
+    $('#reDrop', body).onclick = e => e.currentTarget.classList.toggle('on');
+    const read = () => {
+      const n = v => { const x = Math.round(numIn(v)); return x > 0 ? x : null; };
+      let ripMin = n($('#reMin', body).value), ripMax = n($('#reMax', body).value);
+      if (ripMin && ripMax && ripMin > ripMax) [ripMin, ripMax] = [ripMax, ripMin];
+      return { ...it, serie, drop: $('#reDrop', body).classList.contains('on'), ripMin, ripMax, recupero: n($('#reRec', body).value), note: $('#reNote', body).value.trim() };
+    };
+    $('#reDone', body).onclick = () => {
+      const nuovo = read();
+      const dest = $('#reMove', body).value;
+      if (dest) {
+        const destItems = planOf(programma, dest).map(itemOf);
+        if (destItems.some(x => norm(x.esercizio) === norm(nuovo.esercizio))) { toast(`${nuovo.esercizio} c'è già in ${dest}`); return; }
+        items.splice(i, 1);
+        destItems.push(nuovo);
+        saveDays(programma, { [giorno]: items, [dest]: destItems });
+        toast(`Spostato in ${dest}`);
+      } else if (JSON.stringify(nuovo) !== JSON.stringify(it)) {
+        items[i] = nuovo;
+        saveDays(programma, { [giorno]: items });
+      }
+      openDayEditor(programma, giorno);
+    };
+    $('#reDel', body).onclick = () => {
+      items.splice(i, 1);
+      saveDays(programma, { [giorno]: items });
+      openDayEditor(programma, giorno);
+      toast(`${it.esercizio} tolto da ${giorno}`, {
+        label: 'Annulla',
+        fn: () => {
+          const now = planOf(programma, giorno).map(itemOf);
+          now.splice(i, 0, it);
+          saveDays(programma, { [giorno]: now });
+          if (!$('#sheet').hidden) openDayEditor(programma, giorno); else render();
+        },
+      });
+    };
+    $('#reSwap', body).onclick = () => openPicker({
+      title: `Al posto di ${it.esercizio}`,
+      sub: `Nel programma ${programma}, ${giorno}. Serie, range e note restano.`,
+      onPick: nome => {
+        if (items.some((x, j) => j !== i && norm(x.esercizio) === norm(nome))) { toast(`${nome} c'è già in questo giorno`); return; }
+        items[i] = { ...read(), esercizio: nome };
+        saveDays(programma, { [giorno]: items });
+        openRowEditor(programma, giorno, i);
+      },
+    });
+  });
+}
+
+function openProgramEdit(codice) {
+  const p = boot().programmi.find(x => x.codice === codice);
+  if (!p) return;
+  const attivo = codice === activeProgram();
+  openSheet(`
+    <h2>Programma ${esc(codice)}</h2>
+    <label class="field">Descrizione
+      <input id="peDesc" type="text" autocomplete="off" value="${esc(p.descrizione || '')}" placeholder="es. Gennaio-febbraio">
+    </label>
+    <button class="btn" id="peSave">Salva</button>
+    <div style="height:10px"></div>
+    ${attivo ? '<p class="muted small">È il programma attivo.</p>' : `<button class="btn ghost" id="peAct">Rendi attivo</button><div style="height:10px"></div>
+    <button class="btn danger" id="peDel">Elimina programma</button>`}
+  `, body => {
+    $('#peSave', body).onclick = () => {
+      const d = $('#peDesc', body).value.trim();
+      if (d !== (p.descrizione || '')) {
+        p.descrizione = d;
+        saveBoot();
+        queue({ type: 'program', programma: codice, giorni: {}, descrizione: d });
+        flush();
+      }
+      closeSheet();
+      render();
+    };
+    const act = $('#peAct', body);
+    if (act) act.onclick = () => { setActiveProgram(codice); closeSheet(); };
+    const del = $('#peDel', body);
+    if (del) del.onclick = () => openSheet(`<h2>Eliminare il programma ${esc(codice)}?</h2>
+      <p class="confirm-text">Spariscono i suoi ${boot().programma.filter(x => x.programma === codice).length} esercizi dalla scheda Programma. Le serie e gli allenamenti già registrati restano.</p>
+      <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn danger" id="cYes">Elimina</button></div>`, b2 => {
+      $('#cNo', b2).onclick = () => openProgramEdit(codice);
+      $('#cYes', b2).onclick = () => {
+        const b = boot();
+        b.programmi = b.programmi.filter(x => x.codice !== codice);
+        b.programma = b.programma.filter(x => x.programma !== codice);
+        saveBoot();
+        state.outbox = state.outbox.filter(o => !(free(o) && o.type === 'program' && o.programma === codice));
+        queue({ type: 'deleteProgram', programma: codice });
+        flush();
+        closeSheet();
+        toast(`Programma ${codice} eliminato`);
+        render();
+      };
+    });
+  });
+}
+
+function openNewProgram() {
+  const b = boot();
+  const used = new Set(b.programmi.map(p => p.codice));
+  const next = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').find(c => !used.has(c)) || '';
+  openSheet(`
+    <h2>Nuovo programma</h2>
+    <p class="sheet-sub">Per il prossimo bimestre: puoi partire da una copia di un programma che hai già.</p>
+    <div class="grid2">
+      <label class="field">Codice
+        <input id="npCod" type="text" autocomplete="off" value="${esc(next)}" maxlength="12">
+      </label>
+      <label class="field">Copia da
+        <select id="npFrom"><option value="">— vuoto —</option>${b.programmi.map(p => `<option value="${esc(p.codice)}"${p.codice === activeProgram() ? ' selected' : ''}>${esc(p.codice)}</option>`).join('')}</select>
+      </label>
+    </div>
+    <label class="field">Descrizione
+      <input id="npDesc" type="text" autocomplete="off" placeholder="es. Gennaio-febbraio">
+    </label>
+    <button class="btn" id="npSave">Crea programma</button>
+  `, body => {
+    $('#npSave', body).onclick = () => {
+      const codice = $('#npCod', body).value.trim();
+      if (!codice) { toast('Scrivi il codice'); return; }
+      if (/^[=+\-@]/.test(codice)) { toast('Il codice non può cominciare con ' + codice[0]); return; }
+      if (used.has(codice)) { toast(`Il programma ${codice} esiste già`); return; }
+      const from = $('#npFrom', body).value;
+      const descrizione = $('#npDesc', body).value.trim();
+      b.programmi.push({ codice, descrizione });
+      const giorni = {};
+      b.giorni.forEach(g => { giorni[g] = from ? planOf(from, g).map(itemOf) : []; });
+      Object.entries(giorni).forEach(([g, items]) => {
+        b.programma = b.programma.concat(items.map((it, i) => ({ programma: codice, giorno: g, ordine: i + 1, ...it })));
+      });
+      saveBoot();
+      queue({ type: 'program', programma: codice, giorni, descrizione });
+      flush();
+      closeSheet();
+      toast(`Programma ${codice} creato`);
+      render();
+    };
+  });
+}
+
+/* Trascinamento con pressione lunga dentro una lista (riordino degli esercizi di un giorno).
+   Restituisce la funzione che toglie gli ascoltatori, da chiamare alla chiusura del pannello. */
+const deDrag = { justDropped: false };
+function setupListDrag(list, rowSel, onDrop) {
+  if (!list) return () => {};
+  let timer = null, start = null, row = null, ph = null, offset = 0, active = false;
+  list.addEventListener('pointerdown', e => {
+    const r = e.target.closest(rowSel);
+    if (!r || e.button > 0 || active) return;
+    start = { x: e.clientX, y: e.clientY };
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      active = true;
+      row = r;
+      const rect = r.getBoundingClientRect();
+      offset = start.y - rect.top;
+      ph = document.createElement('div');
+      ph.className = 'de-row placeholder';
+      ph.style.height = rect.height + 'px';
+      r.parentNode.insertBefore(ph, r);
+      Object.assign(r.style, { position: 'fixed', left: rect.left + 'px', width: rect.width + 'px', top: rect.top + 'px', margin: 0, zIndex: 70 });
+      r.classList.add('dragging');
+      if (navigator.vibrate) navigator.vibrate(25);
+    }, 300);
+  });
+  const move = e => {
+    if (!active) {
+      if (timer && start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8) { clearTimeout(timer); timer = null; }
+      return;
+    }
+    row.style.top = (e.clientY - offset) + 'px';
+    const after = $$(rowSel, list).filter(r => r !== row).find(r => { const b = r.getBoundingClientRect(); return e.clientY < b.top + b.height / 2; });
+    if (after) list.insertBefore(ph, after); else list.appendChild(ph);
+  };
+  const end = () => {
+    clearTimeout(timer); timer = null;
+    if (!active) return;
+    active = false;
+    deDrag.justDropped = true;
+    setTimeout(() => { deDrag.justDropped = false; }, 350);
+    list.insertBefore(row, ph);
+    ph.parentNode.removeChild(ph);
+    row.removeAttribute('style');
+    row.classList.remove('dragging');
+    const order = $$(rowSel, list).map(r => Number(r.dataset.i));
+    row = null;
+    if (order.some((v, i) => v !== i)) onDrop(order);
+  };
+  const noScroll = e => { if (active) e.preventDefault(); };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+  document.addEventListener('touchmove', noScroll, { passive: false });
+  list.addEventListener('contextmenu', e => { if (active || timer) e.preventDefault(); });
+  return () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    document.removeEventListener('touchmove', noScroll);
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1000,6 +1521,9 @@ function bind() {
   window.addEventListener('popstate', () => closeSheet(true));
   $$('.tabbar button').forEach(b => { b.onclick = () => switchView(b.dataset.view); });
   $('#timer').onclick = () => openTimer();
+  $$('#dbSeg button').forEach(b => {
+    b.onclick = () => { state.dbTab = b.dataset.t; store.set('dbTab', state.dbTab); $('#dbBody').innerHTML = ''; renderDb(); };
+  });
 
   $('#cfgSave').onclick = async () => {
     state.cfg = { url: $('#cfgUrl').value.trim(), token: $('#cfgToken').value.trim() };
