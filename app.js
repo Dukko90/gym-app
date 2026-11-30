@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.6';
+const APP_VERSION = '2026-11-30.7';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -116,8 +116,14 @@ function activeProgram() { return boot().impostazioni.programmaAttivo || (boot()
 function recuperoDef() { return Number(boot().impostazioni.recupero) || RECUPERO_DEF; }
 function exOf(nome) { return boot().esercizi.find(e => norm(e.nome) === norm(nome)) || null; }
 function passoOf(nome) { const e = exOf(nome); return (e && e.passo) || PASSO_DEF; }
-/** Monolaterale predefinito di un esercizio (quando lo aggiungi a un giorno o per oggi). */
-function monoDef(nome) { const e = exOf(nome); return Boolean(e && e.monolaterale); }
+/** Esercizio che si fa sia a due lati sia a uno: solo lui ha il selettore Bilaterale | Monolaterale. */
+function monoBi(nome) { const e = exOf(nome); return Boolean(e && (e.monoBi !== undefined ? e.monoBi : e.monolaterale)); }
+/** Variante con cui parte quando lo aggiungi a un giorno o per oggi: l'ultima che hai fatto, altrimenti bilaterale. */
+function monoDef(nome) {
+  if (!monoBi(nome)) return false;
+  const u = boot().ultime, b = u[vk(nome, false)], m = u[vk(nome, true)];
+  return Boolean(m && (!b || m.data > b.data));
+}
 /** Selettore Bilaterale | Monolaterale, uguale in ogni scheda. ro = solo da leggere (card dell'allenamento). */
 function monoSeg(id, mono, ro = false) {
   const b = (m, t) => (ro
@@ -373,10 +379,10 @@ function slots() {
     const slot = 'p' + i;
     const nome = cur.swaps[slot] || p.esercizio;
     const def = cur.swaps[slot] ? monoDef(nome) : Boolean(p.mono);
-    return { slot, plan: p, orig: p.esercizio, nome, mono: monoOggi(slot, def), ordine: i + 1 };
+    return { slot, plan: p, orig: p.esercizio, nome, mono: monoBi(nome) && monoOggi(slot, def), ordine: i + 1 };
   });
   cur.extra.forEach((nome, i) => {
-    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoOggi('x' + i, monoDef(nome)), ordine: out.length + 1, extra: true });
+    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoBi(nome) && monoOggi('x' + i, monoDef(nome)), ordine: out.length + 1, extra: true });
   });
   return out;
 }
@@ -684,7 +690,7 @@ function exCard(s) {
   return `<div class="card ex" data-slot="${s.slot}">
     <div class="ex-head">
       <div class="ex-title"><h3 data-act="hist">${esc(s.nome)}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
-      ${monoSeg('', s.mono, true)}
+      ${monoBi(s.nome) ? monoSeg('', s.mono, true) : ''}
       ${s.orig && s.nome !== s.orig ? `<div class="ex-sub">al posto di ${esc(s.orig)}, solo per oggi</div>` : ''}
       ${s.extra ? '<div class="ex-sub">aggiunto per oggi</div>' : ''}
       <div class="ex-meta">${esc(meta)}</div>
@@ -928,7 +934,7 @@ function openExercisePicker(s) {
   openPicker({
     title: s ? `Cambia ${s.nome}` : 'Aggiungi un esercizio',
     sub: "Vale solo per l'allenamento di oggi: il programma non cambia.",
-    top: (s ? `<div class="field">Oggi ${monoSeg('exMono', s.mono)}</div>` : '')
+    top: (s && monoBi(s.nome) ? `<div class="field">Oggi ${monoSeg('exMono', s.mono)}</div>` : '')
       + (restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : ''),
     onPick: nome => { pickExercise(s, nome, scelto); closeSheet(); },
     onMount: body => {
@@ -1048,10 +1054,11 @@ function validName(nome, old = null) {
 
 /** Nuovo esercizio: subito sul telefono, poi nel foglio. */
 function addExerciseLocal(f) {
-  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monolaterale: Boolean(f.monolaterale), note: f.note || '', ultimaData: '' });
+  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monoBi: Boolean(f.monoBi), note: f.note || '', ultimaData: '' });
   boot().esercizi.push(e);
   saveBoot();
-  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monolaterale: e.monolaterale, note: e.note, nuovo: true } });
+  // monolaterale = stesso campo per lo script di prima
+  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, monolaterale: e.monoBi, note: e.note, nuovo: true } });
   flush();
   return e;
 }
@@ -1114,7 +1121,7 @@ function renderDbExList() {
     .sort((x, y) => x.nome.localeCompare(y.nome, 'it'));
   $('#dbCount').textContent = `${list.length} ${list.length === 1 ? 'esercizio' : 'esercizi'}`;
   $('#dbList').innerHTML = list.map(e => {
-    const meta = [e.gruppoMuscolare, e.attrezzo, e.passo ? `passo ${fmtN(e.passo)} kg` : '', e.monolaterale ? 'monolaterale' : ''].filter(Boolean).join(' · ');
+    const meta = [e.gruppoMuscolare, e.attrezzo, e.passo ? `passo ${fmtN(e.passo)} kg` : '', monoBi(e.nome) ? 'mono/bi' : ''].filter(Boolean).join(' · ');
     const n = usageOf(e.nome).length;
     return `<button class="li db-item" data-n="${esc(e.nome)}">
       <span class="nm"><div>${esc(e.nome)}</div><div class="meta">${esc(meta || 'da completare')}</div></span>
@@ -1126,7 +1133,8 @@ function renderDbExList() {
 /** Scheda di un esercizio: nuovo (ex = null) o da modificare. */
 function openExerciseEdit(ex, pre = {}) {
   const b = boot();
-  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monolaterale: false, note: '' };
+  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '' };
+  const mb0 = ex ? monoBi(ex.nome) : false;
   const usi = ex ? usageOf(ex.nome) : [];
   const attrezzi = (b.attrezzi || []).map(a => a.nome);
   if (e.attrezzo && !attrezzi.some(a => norm(a) === norm(e.attrezzo))) attrezzi.push(e.attrezzo);
@@ -1148,17 +1156,23 @@ function openExerciseEdit(ex, pre = {}) {
     <label class="field">Passo − / + del carico (kg)
       <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
     </label>
-    <div class="field">Predefinito
-      ${monoSeg('eeMono', e.monolaterale)}
-      <span class="muted small">come parte quando lo aggiungi a un giorno o all'allenamento; nel programma lo cambi per ogni giorno</span>
+    <div class="field">Mono/bi
+      <div class="opt-row"><button class="toggle blue${mb0 ? ' on' : ''}" id="eeMonoBi">A due lati o a uno</button></div>
+      <span class="muted small">acceso: in allenamento e nel programma scegli Bilaterale o Monolaterale, con ultima volta e record separati. Spento per bilanciere, trazioni o esercizi già a un braccio</span>
     </div>
+    ${ex ? '<div id="eeStats"></div>' : ''}
     <label class="field">Note
       <input id="eeNote" type="text" autocomplete="off" value="${esc(e.note || '')}">
     </label>
     <button class="btn" id="eeSave">${ex ? 'Salva' : 'Crea esercizio'}</button>
     ${ex ? '<div style="height:10px"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
   `, body => {
-    const eeMono = bindMonoSeg($('#eeMono', body));
+    const mbBtn = $('#eeMonoBi', body);
+    let variante = ex ? monoDef(ex.nome) : false;
+    const stats = () => { if (ex) drawExStats(ex.nome, mbBtn.classList.contains('on'), variante, v => { variante = v; stats(); }); };
+    mbBtn.onclick = () => { mbBtn.classList.toggle('on'); stats(); };
+    stats();
+    if (ex) loadHist(ex.nome).then(stats);
     $('#eeAttr', body).onchange = () => {
       const d = passoAttrezzo($('#eeAttr', body).value);
       $('#eePasso', body).placeholder = d ? 'predefinito dell\'attrezzo: ' + fmtN(d) : 'predefinito: ' + fmtN(PASSO_DEF);
@@ -1170,7 +1184,7 @@ function openExerciseEdit(ex, pre = {}) {
       const passo = numIn($('#eePasso', body).value);
       const f = {
         nome, gruppo: $('#eeGruppo', body).value, attrezzo: $('#eeAttr', body).value,
-        passoProprio: passo > 0 ? rq(passo) : null, monolaterale: eeMono(), note: $('#eeNote', body).value.trim(),
+        passoProprio: passo > 0 ? rq(passo) : null, monoBi: mbBtn.classList.contains('on'), note: $('#eeNote', body).value.trim(),
       };
       if (!ex) {
         addExerciseLocal(f);
@@ -1181,7 +1195,7 @@ function openExerciseEdit(ex, pre = {}) {
         fillExercise(ex);
         if (old !== nome) renameLocal(old, nome);
         saveBoot();
-        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monolaterale: f.monolaterale, note: f.note } });
+        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, monolaterale: f.monoBi, note: f.note } });
         flush();
         toast('Esercizio salvato');
       }
@@ -1304,10 +1318,10 @@ function openRowEditor(programma, giorno, i) {
     <div class="qty-line"><span>Serie</span>
       <button class="qb" data-d="-1">−</button><b id="reSerie">${it.serie}</b><button class="qb" data-d="1">+</button>
       <button class="toggle blue${it.drop ? ' on' : ''}" id="reDrop">+ drop set</button></div>
-    <div class="field">In questo giorno
+    ${monoBi(it.esercizio) ? `<div class="field">In questo giorno
       ${monoSeg('reMono', it.mono)}
       <span class="muted small">monolaterale = un braccio o una gamba alla volta: ultima volta e carichi separati</span>
-    </div>
+    </div>` : ''}
     <div class="grid3">
       ${numField('reMin', 'Rip min', it.ripMin)}
       ${numField('reMax', 'Rip max', it.ripMax)}
@@ -1330,7 +1344,8 @@ function openRowEditor(programma, giorno, i) {
       b.onclick = () => { serie = Math.max(1, Math.min(10, serie + Number(b.dataset.d))); $('#reSerie', body).textContent = serie; };
     });
     $('#reDrop', body).onclick = e => e.currentTarget.classList.toggle('on');
-    const reMono = bindMonoSeg($('#reMono', body));
+    const reMonoEl = $('#reMono', body);
+    const reMono = reMonoEl ? bindMonoSeg(reMonoEl) : () => false;
     const read = () => {
       const n = v => { const x = Math.round(numIn(v)); return x > 0 ? x : null; };
       let ripMin = n($('#reMin', body).value), ripMax = n($('#reMax', body).value);
@@ -1775,11 +1790,9 @@ function openSetEdit(sessId, set) {
 
 /* ---------- storico di un esercizio ---------- */
 
-async function openExerciseHistory(nome, mono) {
+/** Tutte le sessioni di un esercizio dal foglio (le due varianti insieme), in histCache. */
+async function loadHist(nome) {
   const k = norm(nome);
-  let variante = mono;
-  const show = () => drawExerciseHistory(nome, variante, v => { variante = v; show(); });
-  openSheet(`<div id="ehBox" data-k="${esc(k)}"></div>`, () => show());
   if (!configured() || !navigator.onLine) return;
   try {
     const d = await api('history', { esercizio: nome, limit: 500 });
@@ -1787,8 +1800,42 @@ async function openExerciseHistory(nome, mono) {
   } catch (err) {
     if (!histCache[k]) histCache[k] = { error: err.message };
   }
+}
+
+async function openExerciseHistory(nome, mono) {
+  const k = norm(nome);
+  let variante = mono;
+  const show = () => drawExerciseHistory(nome, variante, v => { variante = v; show(); });
+  openSheet(`<div id="ehBox" data-k="${esc(k)}"></div>`, () => show());
+  await loadHist(nome);
   const box = $('#ehBox');
   if (box && box.dataset.k === k) show();
+}
+
+/** Scheda esercizio (Database): ultima volta e record di sempre della variante scelta. */
+function drawExStats(nome, mb, variante, setVariante) {
+  const box = $('#eeStats');
+  if (!box) return;
+  const mono = mb && variante;
+  const u = boot().ultime[vk(nome, mono)];
+  const data = histCache[norm(nome)];
+  let rec = null;
+  if (Array.isArray(data)) {
+    variantSessions(data, mono).forEach(r => { if (r.top && (!rec || r.top.e1rm > rec.e1rm)) rec = { ...r.top, data: r.data }; });
+  }
+  const giorno = d => parseDate(d).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
+  const recTxt = rec ? `<b>${fmtN(rec.e1rm)} kg</b><span>1RM stimato · ${fmtN(rec.carico)} × ${rec.rip} · ${esc(giorno(rec.data))}</span>`
+    : `<b>–</b><span>${Array.isArray(data) ? 'nessuna serie registrata' : data && data.error ? 'non riesco a leggerlo' : configured() && navigator.onLine ? 'lo leggo dal foglio…' : 'serve la rete'}</span>`;
+  const lastTxt = u ? `<b>${esc(setsTxt(u.serie))}</b><span>${u.partenza ? 'valori di partenza' : esc(relDay(u.data))}</span>` : '<b>–</b><span>mai fatto</span>';
+  box.innerHTML = `${mb ? monoSeg('eeVar', mono) : ''}
+    <div class="stats ee-stats">
+      <div class="stat"><small>Ultima volta</small>${lastTxt}</div>
+      <div class="stat"><small>Record di sempre</small>${recTxt}</div>
+    </div>
+    <button class="btn ghost" id="eeHist">Storico e grafico</button>`;
+  const seg = $('#eeVar', box);
+  if (seg) bindMonoSeg(seg, v => setVariante(v));
+  $('#eeHist', box).onclick = () => openExerciseHistory(nome, mono);
 }
 
 /** Le sessioni di una variante (mono o bi), dalla più recente, con i numeri che servono. */

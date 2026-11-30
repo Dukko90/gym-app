@@ -387,7 +387,7 @@ function esercizioDaRiga_(r, imp) {
     attrezzo: attrezzo,
     passo: passoProprio || def || null, // passo effettivo dei pulsanti − / + (null = predefinito dell'app)
     passoProprio: passoProprio,
-    monolaterale: si_(r[5]),
+    monoBi: si_(r[5]), // colonna F "Mono/bi": si fa sia a due lati sia a uno (selettore Bilaterale | Monolaterale)
     note: String(r[6] || '').trim(),
     ultimaData: cellDate_(r[7]), // dalla formula H (Log + Archivio)
   };
@@ -892,7 +892,8 @@ function history_(esercizio, limit, mono) {
 /* ------------------------------------------------------------------ */
 
 /**
- * Crea o modifica un esercizio: { nome, gruppo, attrezzo, passo, monolaterale, note, nuovo }.
+ * Crea o modifica un esercizio: { nome, gruppo, attrezzo, passo, monoBi, note, nuovo }.
+ * (monolaterale è il vecchio nome di monoBi: stessa colonna F, vale ancora.)
  * Con nuovo = true rifiuta un nome già usato (senza, un nome esistente viene aggiornato).
  * Con vecchioNome diverso da nome lo rinomina anche in Programma, Log e Archivio
  * (le serie registrate tengono i loro valori). I campi non mandati restano com'erano.
@@ -905,12 +906,13 @@ function saveExercise_(vecchioNome, e) {
   const cur = es.byKey[key_(vecchioNome || nome)] || null;
   if (cur && key_(nome) !== key_(cur.nome) && es.byKey[key_(nome)]) throw new Error('Esiste già un esercizio chiamato ' + nome);
   if (cur && e.nuovo && !vecchioNome) throw new Error('Esiste già un esercizio chiamato ' + cur.nome);
-  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monolaterale: false, note: '' };
+  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '' };
+  const mb = e.monoBi !== undefined ? e.monoBi : e.monolaterale;
   const v = {
     gruppo: e.gruppo !== undefined ? String(e.gruppo || '').trim() : prev.gruppo,
     attrezzo: e.attrezzo !== undefined ? String(e.attrezzo || '').trim() : prev.attrezzo,
     passo: e.passo !== undefined ? numOrNull_(e.passo) : prev.passoProprio,
-    monolaterale: e.monolaterale !== undefined ? si_(e.monolaterale) : prev.monolaterale,
+    monoBi: mb !== undefined ? si_(mb) : prev.monoBi,
     note: e.note !== undefined ? String(e.note || '').trim() : prev.note,
   };
   if (v.passo !== null && v.passo <= 0) v.passo = null;
@@ -923,9 +925,9 @@ function saveExercise_(vecchioNome, e) {
     ensureRows_(s, rowNum);
   }
   s.getRange(rowNum, 1, 1, 2).setValues([[txt_(nome), txt_(v.gruppo)]]);
-  s.getRange(rowNum, 4, 1, 4).setValues([[txt_(v.attrezzo), v.passo === null ? '' : v.passo, v.monolaterale ? 'sì' : '', txt_(v.note)]]);
+  s.getRange(rowNum, 4, 1, 4).setValues([[txt_(v.attrezzo), v.passo === null ? '' : v.passo, v.monoBi ? 'sì' : '', txt_(v.note)]]);
   if (cur && nome !== cur.nome) rinomina_(cur.nome, nome);
-  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monolaterale, v.note, cur ? cur.ultimaData : ''], imp);
+  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : ''], imp);
   out.ultimaData = cur ? cur.ultimaData : '';
   return out;
 }

@@ -463,3 +463,6 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
   padding: 6px 9px; font-size: 12px; line-height: 1.4;
 }
 .chart .tip[hidden] { display: none; }
+.ee-stats { margin: 8px 0 10px; }
+.ee-stats .stat b { font-size: 17px; }
+#eeStats { margin-bottom: 14px; }
