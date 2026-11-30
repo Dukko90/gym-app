@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.2';
+const APP_VERSION = '2026-11-30.3';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -114,6 +114,24 @@ function exOf(nome) { return boot().esercizi.find(e => norm(e.nome) === norm(nom
 function passoOf(nome) { const e = exOf(nome); return (e && e.passo) || PASSO_DEF; }
 /** Monolaterale predefinito di un esercizio (quando lo aggiungi a un giorno o per oggi). */
 function monoDef(nome) { const e = exOf(nome); return Boolean(e && e.monolaterale); }
+/** Selettore Bilaterale | Monolaterale, uguale in ogni scheda. ro = solo da leggere (card dell'allenamento). */
+function monoSeg(id, mono, ro = false) {
+  const b = (m, t) => (ro
+    ? `<span class="${Boolean(m) === Boolean(mono) ? 'on' : ''}">${t}</span>`
+    : `<button type="button" data-m="${m}" class="${Boolean(m) === Boolean(mono) ? 'on' : ''}">${t}</button>`);
+  return `<div class="seg mono-seg${ro ? ' ro' : ''}${mono ? ' is-mono' : ''}"${id ? ` id="${id}"` : ''}${ro ? ' aria-label="' + (mono ? 'Monolaterale' : 'Bilaterale') + '"' : ''}>${b(0, 'Bilaterale')}${b(1, 'Monolaterale')}</div>`;
+}
+/** Collega un selettore: onChange(mono) a ogni cambio. Restituisce la lettura del valore. */
+function bindMonoSeg(el, onChange) {
+  $$('button', el).forEach(b => {
+    b.onclick = () => {
+      $$('button', el).forEach(x => x.classList.toggle('on', x === b));
+      el.classList.toggle('is-mono', b.dataset.m === '1');
+      if (onChange) onChange(b.dataset.m === '1');
+    };
+  });
+  return () => Boolean($('button[data-m="1"]', el).classList.contains('on'));
+}
 /** Chiave delle "ultime volte": a un braccio/gamba e a due sono separate, i carichi non si confrontano. */
 function vk(nome, mono) { return norm(nome) + (mono ? '|mono' : ''); }
 function planOf(programma, giorno) {
@@ -348,12 +366,37 @@ function slots() {
   const out = planOf(cur.programma, cur.giorno).map((p, i) => {
     const slot = 'p' + i;
     const nome = cur.swaps[slot] || p.esercizio;
-    return { slot, plan: p, orig: p.esercizio, nome, mono: cur.swaps[slot] ? monoDef(nome) : Boolean(p.mono), ordine: i + 1 };
+    const def = cur.swaps[slot] ? monoDef(nome) : Boolean(p.mono);
+    return { slot, plan: p, orig: p.esercizio, nome, mono: monoOggi(slot, def), ordine: i + 1 };
   });
   cur.extra.forEach((nome, i) => {
-    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoDef(nome), ordine: out.length + 1, extra: true });
+    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoOggi('x' + i, monoDef(nome)), ordine: out.length + 1, extra: true });
   });
   return out;
+}
+
+/** Monolaterale scelto per oggi nel cambio esercizio, altrimenti quello del programma/esercizio. */
+function monoOggi(slot, def) {
+  const m = state.cur && state.cur.monos ? state.cur.monos[slot] : undefined;
+  return m === undefined ? def : m;
+}
+
+/** Cambia monolaterale per oggi su un esercizio; le serie già fatte lo seguono (anche nel foglio). */
+function setMonoOggi(s, mono) {
+  const cur = state.cur;
+  if (Boolean(s.mono) === mono) return;
+  const k = vk(s.nome, s.mono);
+  curSets().filter(x => vk(x.esercizio, x.mono) === k).forEach(x => {
+    x.mono = mono;
+    queue({ type: 'update', id: x.id, patch: { mono } });
+  });
+  cur.monos = cur.monos || {};
+  cur.monos[s.slot] = mono;
+  if (!cur.ultime[vk(s.nome, mono)]) Object.assign(cur.ultime, snapshotLast([{ nome: s.nome, mono }]));
+  s.mono = mono;
+  saveCur();
+  render();
+  flush();
 }
 
 function lastOf(s) {
@@ -634,7 +677,8 @@ function exCard(s) {
   };
   return `<div class="card ex" data-slot="${s.slot}">
     <div class="ex-head">
-      <div class="ex-title"><h3>${esc(s.nome)}${s.mono ? ' <span class="badge mono">mono</span>' : ''}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
+      <div class="ex-title"><h3>${esc(s.nome)}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
+      ${monoSeg('', s.mono, true)}
       ${s.orig && s.nome !== s.orig ? `<div class="ex-sub">al posto di ${esc(s.orig)}, solo per oggi</div>` : ''}
       ${s.extra ? '<div class="ex-sub">aggiunto per oggi</div>' : ''}
       <div class="ex-meta">${esc(meta)}</div>
@@ -873,12 +917,19 @@ function openSetSheet(s, row) {
 /** Scelta di un esercizio: per cambiarne uno solo per oggi (s) o aggiungerne uno (s = null). */
 function openExercisePicker(s) {
   const restore = s && s.orig && s.nome !== s.orig;
+  let scelto; // monolaterale toccato qui: vale anche per l'esercizio che scegli dopo
   openPicker({
     title: s ? `Cambia ${s.nome}` : 'Aggiungi un esercizio',
     sub: "Vale solo per l'allenamento di oggi: il programma non cambia.",
-    top: restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : '',
-    onPick: nome => { pickExercise(s, nome); closeSheet(); },
-    onMount: body => { const r = $('#exRestore', body); if (r) r.onclick = () => { pickExercise(s, s.orig); closeSheet(); }; },
+    top: (s ? `<div class="field">Oggi ${monoSeg('exMono', s.mono)}</div>` : '')
+      + (restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : ''),
+    onPick: nome => { pickExercise(s, nome, scelto); closeSheet(); },
+    onMount: body => {
+      const r = $('#exRestore', body);
+      if (r) r.onclick = () => { pickExercise(s, s.orig, scelto); closeSheet(); };
+      const m = $('#exMono', body);
+      if (m) bindMonoSeg(m, mono => { scelto = mono; setMonoOggi(s, mono); });
+    },
   });
 }
 
@@ -921,18 +972,24 @@ function openPicker({ title, sub = '', top = '', onPick, onMount }) {
   });
 }
 
-function pickExercise(s, nome) {
+function pickExercise(s, nome, mono) {
   const cur = state.cur;
+  cur.monos = cur.monos || {};
   // l'ultima volta di entrambe le varianti: per oggi vale quella predefinita dell'esercizio
   Object.assign(cur.ultime, snapshotLast([{ nome, mono: false }, { nome, mono: true }].filter(x => !cur.ultime[vk(x.nome, x.mono)])));
   if (s) {
+    const stesso = norm(nome) === norm(s.nome);
     if (s.extra) cur.extra[Number(s.slot.slice(1))] = nome;
     else if (s.orig && norm(nome) === norm(s.orig)) delete cur.swaps[s.slot];
     else cur.swaps[s.slot] = nome;
+    // esercizio nuovo: parte dal suo predefinito, a meno che tu non abbia scelto qui
+    if (mono !== undefined) cur.monos[s.slot] = mono;
+    else if (!stesso) delete cur.monos[s.slot];
     // le bozze dell'esercizio di prima non valgono per quello nuovo
     Object.keys(cur.drafts).forEach(d => { if (d.startsWith(s.slot + '|')) delete cur.drafts[d]; });
   } else {
     cur.extra.push(nome);
+    delete cur.monos['x' + (cur.extra.length - 1)];
   }
   saveCur();
   render();
@@ -1085,10 +1142,7 @@ function openExerciseEdit(ex, pre = {}) {
       <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
     </label>
     <div class="field">Predefinito
-      <div class="seg ee-mono" id="eeMono">
-        <button type="button" data-m="0" class="${e.monolaterale ? '' : 'on'}">Bilaterale</button>
-        <button type="button" data-m="1" class="${e.monolaterale ? 'on' : ''}">Monolaterale</button>
-      </div>
+      ${monoSeg('eeMono', e.monolaterale)}
       <span class="muted small">come parte quando lo aggiungi a un giorno o all'allenamento; nel programma lo cambi per ogni giorno</span>
     </div>
     <label class="field">Note
@@ -1097,7 +1151,7 @@ function openExerciseEdit(ex, pre = {}) {
     <button class="btn" id="eeSave">${ex ? 'Salva' : 'Crea esercizio'}</button>
     ${ex ? '<div style="height:10px"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
   `, body => {
-    $$('#eeMono button', body).forEach(b => { b.onclick = () => $$('#eeMono button', body).forEach(x => x.classList.toggle('on', x === b)); });
+    const eeMono = bindMonoSeg($('#eeMono', body));
     $('#eeAttr', body).onchange = () => {
       const d = passoAttrezzo($('#eeAttr', body).value);
       $('#eePasso', body).placeholder = d ? 'predefinito dell\'attrezzo: ' + fmtN(d) : 'predefinito: ' + fmtN(PASSO_DEF);
@@ -1109,7 +1163,7 @@ function openExerciseEdit(ex, pre = {}) {
       const passo = numIn($('#eePasso', body).value);
       const f = {
         nome, gruppo: $('#eeGruppo', body).value, attrezzo: $('#eeAttr', body).value,
-        passoProprio: passo > 0 ? rq(passo) : null, monolaterale: $('#eeMono [data-m="1"]', body).classList.contains('on'), note: $('#eeNote', body).value.trim(),
+        passoProprio: passo > 0 ? rq(passo) : null, monolaterale: eeMono(), note: $('#eeNote', body).value.trim(),
       };
       if (!ex) {
         addExerciseLocal(f);
@@ -1243,8 +1297,10 @@ function openRowEditor(programma, giorno, i) {
     <div class="qty-line"><span>Serie</span>
       <button class="qb" data-d="-1">−</button><b id="reSerie">${it.serie}</b><button class="qb" data-d="1">+</button>
       <button class="toggle blue${it.drop ? ' on' : ''}" id="reDrop">+ drop set</button></div>
-    <div class="opt-row"><button class="toggle blue${it.mono ? ' on' : ''}" id="reMono">Monolaterale</button>
-      <span class="muted small">un braccio o una gamba alla volta: storico e carichi separati</span></div>
+    <div class="field">In questo giorno
+      ${monoSeg('reMono', it.mono)}
+      <span class="muted small">monolaterale = un braccio o una gamba alla volta: ultima volta e carichi separati</span>
+    </div>
     <div class="grid3">
       ${numField('reMin', 'Rip min', it.ripMin)}
       ${numField('reMax', 'Rip max', it.ripMax)}
@@ -1267,12 +1323,12 @@ function openRowEditor(programma, giorno, i) {
       b.onclick = () => { serie = Math.max(1, Math.min(10, serie + Number(b.dataset.d))); $('#reSerie', body).textContent = serie; };
     });
     $('#reDrop', body).onclick = e => e.currentTarget.classList.toggle('on');
-    $('#reMono', body).onclick = e => e.currentTarget.classList.toggle('on');
+    const reMono = bindMonoSeg($('#reMono', body));
     const read = () => {
       const n = v => { const x = Math.round(numIn(v)); return x > 0 ? x : null; };
       let ripMin = n($('#reMin', body).value), ripMax = n($('#reMax', body).value);
       if (ripMin && ripMax && ripMin > ripMax) [ripMin, ripMax] = [ripMax, ripMin];
-      return { ...it, serie, drop: $('#reDrop', body).classList.contains('on'), mono: $('#reMono', body).classList.contains('on'), ripMin, ripMax, recupero: n($('#reRec', body).value), note: $('#reNote', body).value.trim() };
+      return { ...it, serie, drop: $('#reDrop', body).classList.contains('on'), mono: reMono(), ripMin, ripMax, recupero: n($('#reRec', body).value), note: $('#reNote', body).value.trim() };
     };
     $('#reDone', body).onclick = () => {
       const nuovo = read();
