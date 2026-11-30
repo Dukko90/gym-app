@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.1';
+const APP_VERSION = '2026-11-30.2';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -1084,15 +1084,20 @@ function openExerciseEdit(ex, pre = {}) {
     <label class="field">Passo − / + del carico (kg)
       <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
     </label>
-    <div class="opt-row"><button class="toggle blue${e.monolaterale ? ' on' : ''}" id="eeMono">Monolaterale</button>
-      <span class="muted small">di solito; nel programma lo scegli per ogni giorno</span></div>
+    <div class="field">Predefinito
+      <div class="seg ee-mono" id="eeMono">
+        <button type="button" data-m="0" class="${e.monolaterale ? '' : 'on'}">Bilaterale</button>
+        <button type="button" data-m="1" class="${e.monolaterale ? 'on' : ''}">Monolaterale</button>
+      </div>
+      <span class="muted small">come parte quando lo aggiungi a un giorno o all'allenamento; nel programma lo cambi per ogni giorno</span>
+    </div>
     <label class="field">Note
       <input id="eeNote" type="text" autocomplete="off" value="${esc(e.note || '')}">
     </label>
     <button class="btn" id="eeSave">${ex ? 'Salva' : 'Crea esercizio'}</button>
     ${ex ? '<div style="height:10px"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
   `, body => {
-    $('#eeMono', body).onclick = ev => ev.currentTarget.classList.toggle('on');
+    $$('#eeMono button', body).forEach(b => { b.onclick = () => $$('#eeMono button', body).forEach(x => x.classList.toggle('on', x === b)); });
     $('#eeAttr', body).onchange = () => {
       const d = passoAttrezzo($('#eeAttr', body).value);
       $('#eePasso', body).placeholder = d ? 'predefinito dell\'attrezzo: ' + fmtN(d) : 'predefinito: ' + fmtN(PASSO_DEF);
@@ -1104,7 +1109,7 @@ function openExerciseEdit(ex, pre = {}) {
       const passo = numIn($('#eePasso', body).value);
       const f = {
         nome, gruppo: $('#eeGruppo', body).value, attrezzo: $('#eeAttr', body).value,
-        passoProprio: passo > 0 ? rq(passo) : null, monolaterale: $('#eeMono', body).classList.contains('on'), note: $('#eeNote', body).value.trim(),
+        passoProprio: passo > 0 ? rq(passo) : null, monolaterale: $('#eeMono [data-m="1"]', body).classList.contains('on'), note: $('#eeNote', body).value.trim(),
       };
       if (!ex) {
         addExerciseLocal(f);

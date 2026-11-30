@@ -392,3 +392,6 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 .badge.mono { background: var(--accent-soft); color: var(--accent); vertical-align: 2px; margin-left: 4px; }
 .opt-row { align-items: center; }
 .opt-row .muted.small { flex: 1; min-width: 160px; margin: 0; }
+.seg.ee-mono { margin: 6px 0 4px; border: 1px solid var(--line); }
+.seg.ee-mono button { color: var(--text); font-size: 14px; padding: 9px; }
+.seg.ee-mono button.on { color: var(--accent); }
