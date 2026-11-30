@@ -392,10 +392,10 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 .badge.mono { background: var(--accent-soft); color: var(--accent); vertical-align: 2px; margin-left: 4px; }
 .opt-row { align-items: center; }
 .opt-row .muted.small { flex: 1; min-width: 160px; margin: 0; }
-/* Bilaterale = blu, Monolaterale = viola (il verde è già delle serie fatte) */
-:root { --bi: #0969da; --bi-soft: #ddf4ff; --mono: #8250df; --mono-soft: #fbefff; }
+/* Bilaterale = verde acqua, Monolaterale = viola (il blu è dell'app, il verde delle serie fatte) */
+:root { --bi: #1b7c83; --bi-soft: #e0f7f7; --bi-on: #fff; --mono: #8250df; --mono-soft: #fbefff; }
 @media (prefers-color-scheme: dark) {
-  :root { --bi: #4493f8; --bi-soft: rgba(56, 139, 253, .15); --mono: #a371f7; --mono-soft: rgba(163, 113, 247, .15); }
+  :root { --bi: #39c5cf; --bi-soft: rgba(57, 197, 207, .15); --bi-on: #0d1117; --mono: #a371f7; --mono-soft: rgba(163, 113, 247, .15); }
 }
 .seg.mono-seg { margin: 6px 0 4px; padding: 3px; gap: 3px; border: 1px solid var(--line); background: var(--bg); }
 .seg.mono-seg > * {
@@ -407,7 +407,7 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 .seg.mono-seg > [data-m="0"]:not(.on) { background: var(--bi-soft); }
 .seg.mono-seg > [data-m="1"]:not(.on) { background: var(--mono-soft); }
 .seg.mono-seg > .on { color: #fff; box-shadow: var(--shadow); }
-.seg.mono-seg > [data-m="0"].on { background: var(--bi); border-color: var(--bi); }
+.seg.mono-seg > [data-m="0"].on { background: var(--bi); border-color: var(--bi); color: var(--bi-on); }
 .seg.mono-seg > [data-m="1"].on { background: var(--mono); border-color: var(--mono); }
 .seg.mono-seg > .on::before { content: '✓ '; }
 /* nella card: solo da leggere, più compatto; l'opzione spenta resta leggibile ma in secondo piano */
