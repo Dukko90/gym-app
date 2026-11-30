@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.3';
+const APP_VERSION = '2026-11-30.4';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -117,7 +117,7 @@ function monoDef(nome) { const e = exOf(nome); return Boolean(e && e.monolateral
 /** Selettore Bilaterale | Monolaterale, uguale in ogni scheda. ro = solo da leggere (card dell'allenamento). */
 function monoSeg(id, mono, ro = false) {
   const b = (m, t) => (ro
-    ? `<span class="${Boolean(m) === Boolean(mono) ? 'on' : ''}">${t}</span>`
+    ? `<span data-m="${m}" class="${Boolean(m) === Boolean(mono) ? 'on' : ''}">${t}</span>`
     : `<button type="button" data-m="${m}" class="${Boolean(m) === Boolean(mono) ? 'on' : ''}">${t}</button>`);
   return `<div class="seg mono-seg${ro ? ' ro' : ''}${mono ? ' is-mono' : ''}"${id ? ` id="${id}"` : ''}${ro ? ' aria-label="' + (mono ? 'Monolaterale' : 'Bilaterale') + '"' : ''}>${b(0, 'Bilaterale')}${b(1, 'Monolaterale')}</div>`;
 }
