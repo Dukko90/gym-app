@@ -7,7 +7,7 @@
  * dello script (vedi setup()).
  *
  * Il foglio resta la fonte di verità. Lo script scrive solo le colonne di dati:
- * le colonne calcolate (Esercizi C e H:K, Log/Archivio N:O, Dashboard) restano formule.
+ * le colonne calcolate (Esercizi C e H:K, Log/Archivio O:P, Dashboard) restano formule.
  */
 
 const SH = {
@@ -27,13 +27,33 @@ function tz_() {
 }
 
 // Log e Archivio: A Data, B Ora, C Sessione, D Giorno, E Esercizio, F Serie n°, G Carico (kg), H Rip,
-// I Tipo, J Cedimento, K Note, L ID, M Ordine. N (e1RM) e O (Volume) sono ARRAYFORMULA: non si scrivono.
-const LOG_COLS = 13;
-const L = { DATA: 0, ORA: 1, SESS: 2, GIORNO: 3, ES: 4, N: 5, CARICO: 6, RIP: 7, TIPO: 8, CED: 9, NOTE: 10, ID: 11, ORD: 12 };
+// I Tipo, J Cedimento, K Note, L ID, M Ordine, N Monolaterale. O (e1RM) e P (Volume) sono ARRAYFORMULA: non si scrivono.
+const L = { DATA: 0, ORA: 1, SESS: 2, GIORNO: 3, ES: 4, N: 5, CARICO: 6, RIP: 7, TIPO: 8, CED: 9, NOTE: 10, ID: 11, ORD: 12, MONO: 13 };
 const TIPI = ['normale', 'drop', 'riscaldamento'];
 
-// Programma: A Programma, B Giorno, C Ordine, D Esercizio, E Serie, F Drop set, G Rip min, H Rip max, I Recupero (s), J Note
-const PROG_COLS = 10;
+// Programma: A Programma, B Giorno, C Ordine, D Esercizio, E Serie, F Drop set, G Rip min, H Rip max, I Recupero (s),
+// J Note, K Monolaterale
+const P_MONO = 10;
+
+/*
+ * La colonna Monolaterale (Log/Archivio N, Programma K) è arrivata dopo: finché nel foglio non c'è,
+ * lo script legge e scrive le colonne di prima, così non finisce mai sopra le formule di e1RM e Volume.
+ */
+const MONO = 'Monolaterale';
+const COLS_ = {};
+function colonne_(sheet, colMono) {
+  if (!sheet) return colMono;
+  const n = sheet.getName();
+  if (COLS_[n] === undefined) {
+    COLS_[n] = sheet.getMaxColumns() > colMono && String(sheet.getRange(1, colMono + 1).getValue()).trim() === MONO
+      ? colMono + 1 : colMono;
+  }
+  return COLS_[n];
+}
+function logCols_(sheet) { return colonne_(sheet, L.MONO); }
+function progCols_(sheet) { return colonne_(sheet, P_MONO); }
+/** Chiave dell'ultima volta: le serie a un braccio/gamba sono separate da quelle a due. */
+function chiaveUltime_(nome, mono) { return key_(nome) + (mono ? '|mono' : ''); }
 
 // Esercizi: A Esercizio, B Gruppo (codice), C Gruppo muscolare (formula), D Attrezzo, E Passo (kg),
 // F Monolaterale, G Note, H:K ultima volta e record (formule)
@@ -115,7 +135,7 @@ function handle_(req) {
       case 'sessions':
         return json_(Object.assign({ ok: true }, sessions_(req.limit, req.offset)));
       case 'history':
-        return json_(Object.assign({ ok: true }, history_(req.esercizio, req.limit)));
+        return json_(Object.assign({ ok: true }, history_(req.esercizio, req.limit, req.mono)));
       // programma ed esercizi
       case 'saveExercise':
         return json_({ ok: true, esercizio: withLock_(() => saveExercise_(req.vecchioNome, req.esercizio || {})) });
@@ -207,7 +227,7 @@ function si_(v) {
   return ['sì', 'si', 'x', 'true', '1', 'yes'].indexOf(String(v || '').trim().toLowerCase()) >= 0;
 }
 
-/** Massimale stimato (Epley), come la colonna N del Log. */
+/** Massimale stimato (Epley), come la colonna O del Log. */
 function e1rm_(carico, rip) {
   return rip > 0 && carico > 0 ? round1_(carico * (1 + rip / 30)) : 0;
 }
@@ -403,13 +423,14 @@ function rigaProgramma_(r) {
     ripMax: numOrNull_(r[7]),
     recupero: numOrNull_(r[8]),
     note: String(r[9] || '').trim(),
+    mono: si_(r[P_MONO]),
   };
 }
 
 function programmaRows_() {
   const s = sheet_(SH.PROGRAMMA);
   const last = lastRow_(s);
-  const rows = last > 1 ? s.getRange(2, 1, last - 1, PROG_COLS).getValues() : [];
+  const rows = last > 1 ? s.getRange(2, 1, last - 1, progCols_(s)).getValues() : [];
   return { sheet: s, rows: rows.filter(r => String(r[0]).trim() && String(r[3]).trim()) };
 }
 
@@ -420,7 +441,7 @@ function programma_() {
 function logRows_() {
   const s = sheet_(SH.LOG);
   const last = lastRow_(s);
-  return { sheet: s, rows: last > 1 ? s.getRange(2, 1, last - 1, LOG_COLS).getValues() : [] };
+  return { sheet: s, rows: last > 1 ? s.getRange(2, 1, last - 1, logCols_(s)).getValues() : [] };
 }
 
 /** Archivio: può non esistere ancora (si crea con la condensazione). */
@@ -428,7 +449,7 @@ function archivioRows_() {
   const s = ss_().getSheetByName(SH.ARCHIVIO);
   const last = s ? lastRow_(s) : 1;
   if (last < 2) return { sheet: s, rows: [] };
-  return { sheet: s, rows: s.getRange(2, 1, last - 1, LOG_COLS).getValues() };
+  return { sheet: s, rows: s.getRange(2, 1, last - 1, logCols_(s)).getValues() };
 }
 
 function rowToSet_(r) {
@@ -446,12 +467,15 @@ function rowToSet_(r) {
     cedimento: si_(r[L.CED]),
     note: String(r[L.NOTE] || ''),
     ordine: numOrNull_(r[L.ORD]),
+    mono: si_(r[L.MONO]),
   };
 }
 
-function setToRow_(s) {
-  return [parseDate_(s.data), s.ora, txt_(s.sessione), txt_(s.giorno), txt_(s.esercizio), s.n, s.carico, s.rip,
+function setToRow_(s, cols) {
+  const row = [parseDate_(s.data), s.ora, txt_(s.sessione), txt_(s.giorno), txt_(s.esercizio), s.n, s.carico, s.rip,
     s.tipo, s.cedimento ? 'sì' : '', txt_(s.note), txt_(s.id), s.ordine === null ? '' : s.ordine];
+  if (cols > L.MONO) row.push(s.mono ? 'sì' : '');
+  return row;
 }
 
 function rowToSession_(r) {
@@ -488,9 +512,11 @@ function trovaPerId_(s, idCol, nCols, id) {
 /** La serie con questo ID: prima nel Log, poi nell'Archivio (archiviata = true). */
 function trovaSerie_(id) {
   if (!id) throw new Error('ID mancante');
-  const d = trovaPerId_(sheet_(SH.LOG), L.ID + 1, LOG_COLS, id);
+  const log = sheet_(SH.LOG);
+  const d = trovaPerId_(log, L.ID + 1, logCols_(log), id);
   if (d) return d;
-  const a = trovaPerId_(ss_().getSheetByName(SH.ARCHIVIO), L.ID + 1, LOG_COLS, id);
+  const arch = ss_().getSheetByName(SH.ARCHIVIO);
+  const a = trovaPerId_(arch, L.ID + 1, logCols_(arch), id);
   if (a) a.archiviata = true;
   return a;
 }
@@ -531,7 +557,7 @@ function bootstrap_() {
 function ultime_(es) {
   const out = {};
   ultimeDa_(logRows_().rows, out);
-  const mancano = es.list.some(e => e.ultimaData && !out[key_(e.nome)]);
+  const mancano = es.list.some(e => e.ultimaData && !out[chiaveUltime_(e.nome, false)] && !out[chiaveUltime_(e.nome, true)]);
   if (mancano) {
     const arch = {};
     ultimeDa_(archivioRows_().rows, arch);
@@ -545,12 +571,12 @@ function ultimeDa_(rows, out) {
   rows.forEach(r => {
     const nome = String(r[L.ES] || '').trim();
     if (!nome) return;
-    const k = key_(nome);
     const s = rowToSet_(r);
+    const k = chiaveUltime_(nome, s.mono);
     const cur = out[k];
     // a parità di data vince la sessione scritta più in basso (la più recente)
     if (!cur || s.data > cur.data || (s.data === cur.data && s.sessione !== cur.sessione)) {
-      out[k] = { esercizio: nome, data: s.data, sessione: s.sessione, giorno: s.giorno, serie: [s] };
+      out[k] = { esercizio: nome, mono: s.mono, data: s.data, sessione: s.sessione, giorno: s.giorno, serie: [s] };
     } else if (s.data === cur.data && s.sessione === cur.sessione) {
       cur.serie.push(s);
     }
@@ -597,6 +623,7 @@ function normSet_(s) {
     cedimento: si_(s.cedimento),
     note: String(s.note || '').trim(),
     ordine: numOrNull_(s.ordine),
+    mono: si_(s.mono),
   };
   parseDate_(set.data); // solleva un errore se la data non è valida
   if (!set.sessione) set.sessione = 'sess-' + set.data + '-' + key_(set.giorno || 'libero').replace(/\s+/g, '');
@@ -611,6 +638,7 @@ function normSet_(s) {
 function addSets_(sets) {
   if (!Array.isArray(sets) || !sets.length) return [];
   const sheet = sheet_(SH.LOG);
+  const cols = logCols_(sheet);
   const last = lastRow_(sheet);
   const existing = {};
   if (last > 1) sheet.getRange(2, L.ID + 1, last - 1, 1).getValues().forEach(r => { if (r[0]) existing[String(r[0])] = true; });
@@ -622,7 +650,7 @@ function addSets_(sets) {
     result.push(s);
     if (existing[s.id]) return; // già salvata
     existing[s.id] = true;
-    rows.push(setToRow_(s));
+    rows.push(setToRow_(s, cols));
     if (!nuoveSessioni[s.sessione]) {
       nuoveSessioni[s.sessione] = { id: s.sessione, data: s.data, giorno: s.giorno, inizio: s.ora, programma: x.programma };
     }
@@ -630,7 +658,7 @@ function addSets_(sets) {
   if (rows.length) {
     const start = last + 1;
     ensureRows_(sheet, start + rows.length - 1);
-    sheet.getRange(start, 1, rows.length, LOG_COLS).setValues(rows);
+    sheet.getRange(start, 1, rows.length, cols).setValues(rows);
     creaSessioniMancanti_(Object.keys(nuoveSessioni).map(k => nuoveSessioni[k]));
   }
   return result;
@@ -693,7 +721,7 @@ function allineaSerie_(id, cur) {
 }
 
 /**
- * Modifica una serie: { id, carico?, rip?, n?, tipo?, cedimento?, note?, ordine?, esercizio? }.
+ * Modifica una serie: { id, carico?, rip?, n?, tipo?, cedimento?, note?, ordine?, esercizio?, mono? }.
  * Vale anche per le serie già archiviate.
  */
 function updateSet_(req) {
@@ -711,8 +739,9 @@ function updateSet_(req) {
   if (req.note !== undefined) r[L.NOTE] = String(req.note || '').trim();
   if (req.ordine !== undefined) r[L.ORD] = numOrNull_(req.ordine) === null ? '' : numOrNull_(req.ordine);
   if (req.esercizio !== undefined) r[L.ES] = nome_(req.esercizio);
-  // da Sessione (C) a Ordine (M) in una sola scrittura; data e ora restano quelle della cella
-  const out = r.slice(L.SESS, LOG_COLS).map((x, i) => {
+  if (req.mono !== undefined && r.length > L.MONO) r[L.MONO] = si_(req.mono) ? 'sì' : '';
+  // da Sessione (C) all'ultima colonna di dati in una sola scrittura; data e ora restano quelle della cella
+  const out = r.slice(L.SESS).map((x, i) => {
     const c = i + L.SESS;
     return c === L.SESS || c === L.GIORNO || c === L.ES || c === L.NOTE || c === L.ID ? txt_(x) : x;
   });
@@ -797,12 +826,15 @@ function sessions_(limit, offset) {
 /**
  * Storico di un esercizio: le sessioni in cui l'hai fatto (dalla più recente),
  * con carico massimo, miglior e1RM e volume, più i record di sempre.
+ * mono (true/false) tiene solo le serie a un braccio/gamba o solo quelle a due: i carichi non si confrontano.
  */
-function history_(esercizio, limit) {
+function history_(esercizio, limit, mono) {
   const k = key_(esercizio);
   if (!k) throw new Error('Esercizio mancante');
   limit = Math.max(1, Math.min(500, num_(limit) || 50));
-  const rows = archivioRows_().rows.concat(logRows_().rows).filter(r => key_(r[L.ES]) === k);
+  const filtroMono = mono === undefined || mono === null || mono === '' ? null : si_(mono);
+  const rows = archivioRows_().rows.concat(logRows_().rows)
+    .filter(r => key_(r[L.ES]) === k && (filtroMono === null || si_(r[L.MONO]) === filtroMono));
   const gruppi = {};
   const ordine = [];
   rows.forEach(r => {
@@ -838,6 +870,7 @@ function history_(esercizio, limit) {
   sessioni.sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
   return {
     esercizio: rows.length ? String(rows[rows.length - 1][L.ES]) : String(esercizio),
+    mono: filtroMono,
     totaleSessioni: sessioni.length,
     sessioni: sessioni.slice(0, limit),
     record: { e1rm: recE1rm, carico: recCarico },
@@ -987,11 +1020,13 @@ function saveProgram_(codice, giorni, descrizione) {
     const ripMax = numOrNull_(it.ripMax);
     const rec = numOrNull_(it.recupero);
     add.push([codice, g, i + 1, nomeCanonico(it.esercizio), serie, si_(it.drop) ? 'sì' : '',
-      ripMin === null ? '' : ripMin, ripMax === null ? '' : ripMax, rec === null ? '' : rec, String(it.note || '').trim()]);
+      ripMin === null ? '' : ripMin, ripMax === null ? '' : ripMax, rec === null ? '' : rec, String(it.note || '').trim(),
+      si_(it.mono) ? 'sì' : '']);
   }));
   const pIdx = c => { const i = imp.programmi.findIndex(x => x.codice === c); return i < 0 ? 999 : i; };
   const gIdx = g => { const i = imp.giorni.indexOf(g); return i < 0 ? 999 : i; };
-  const rows = keep.concat(add).map(r => r.slice(0, PROG_COLS));
+  const cols = progCols_(p.sheet);
+  const rows = keep.concat(add).map(r => r.slice(0, cols));
   rows.sort((a, b) => (pIdx(String(a[0]).trim()) - pIdx(String(b[0]).trim()))
     || (gIdx(String(a[1]).trim()) - gIdx(String(b[1]).trim()))
     || String(a[1]).localeCompare(String(b[1]))
@@ -1005,9 +1040,10 @@ function scriviProgramma_(s, rows) {
   const out = rows.map(r => r.map((v, i) => (i === 0 || i === 1 || i === 3 || i === 9 ? txt_(v) : v)));
   const oldLast = lastRow_(s);
   ensureRows_(s, out.length + 2);
-  if (out.length) s.getRange(2, 1, out.length, PROG_COLS).setValues(out);
+  const cols = progCols_(s);
+  if (out.length) s.getRange(2, 1, out.length, cols).setValues(out);
   const firstFree = out.length + 2;
-  if (oldLast >= firstFree) s.getRange(firstFree, 1, oldLast - firstFree + 1, PROG_COLS).clearContent();
+  if (oldLast >= firstFree) s.getRange(firstFree, 1, oldLast - firstFree + 1, cols).clearContent();
   const extra = s.getMaxRows() - firstFree;
   if (extra > 0) s.deleteRows(firstFree + 1, extra);
 }

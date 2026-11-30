@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-29.2';
+const APP_VERSION = '2026-11-30.1';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -112,6 +112,10 @@ function activeProgram() { return boot().impostazioni.programmaAttivo || (boot()
 function recuperoDef() { return Number(boot().impostazioni.recupero) || RECUPERO_DEF; }
 function exOf(nome) { return boot().esercizi.find(e => norm(e.nome) === norm(nome)) || null; }
 function passoOf(nome) { const e = exOf(nome); return (e && e.passo) || PASSO_DEF; }
+/** Monolaterale predefinito di un esercizio (quando lo aggiungi a un giorno o per oggi). */
+function monoDef(nome) { const e = exOf(nome); return Boolean(e && e.monolaterale); }
+/** Chiave delle "ultime volte": a un braccio/gamba e a due sono separate, i carichi non si confrontano. */
+function vk(nome, mono) { return norm(nome) + (mono ? '|mono' : ''); }
 function planOf(programma, giorno) {
   return boot().programma.filter(p => p.programma === programma && p.giorno === giorno).sort((a, b) => a.ordine - b.ordine);
 }
@@ -283,10 +287,10 @@ function saveCur() { store.set('cur', state.cur); store.set('sets', state.sets);
 function curSets() { return state.cur ? state.sets.filter(s => s.sessione === state.cur.id) : []; }
 
 /** Copia delle "ultime volte" presa all'inizio: durante l'allenamento non devono diventare le serie di oggi. */
-function snapshotLast(nomi) {
+function snapshotLast(list) {
   const out = {};
-  nomi.forEach(n => {
-    const k = norm(n);
+  list.forEach(x => {
+    const k = vk(x.nome, x.mono);
     const u = boot().ultime[k];
     if (u && (!state.cur || u.sessione !== state.cur.id)) out[k] = u;
   });
@@ -299,7 +303,7 @@ function startSession(giorno) {
     id: uid(), data: todayStr(), programma, giorno, inizio: '',
     swaps: {}, extra: [], extraRows: {}, drafts: {}, ultime: {},
   };
-  state.cur.ultime = snapshotLast(planOf(programma, giorno).map(p => p.esercizio));
+  state.cur.ultime = snapshotLast(planOf(programma, giorno).map(p => ({ nome: p.esercizio, mono: p.mono })));
   saveCur();
 }
 
@@ -315,14 +319,14 @@ function endSession(quiet = false) {
     b.giorniUltimi[cur.programma] = b.giorniUltimi[cur.programma] || {};
     b.giorniUltimi[cur.programma][cur.giorno] = cur.data;
     const byEx = {};
-    curSets().forEach(s => { (byEx[norm(s.esercizio)] = byEx[norm(s.esercizio)] || []).push(s); });
+    curSets().forEach(s => { const k = vk(s.esercizio, s.mono); (byEx[k] = byEx[k] || []).push(s); });
     Object.entries(byEx).forEach(([k, serie]) => {
-      b.ultime[k] = { esercizio: serie[0].esercizio, data: cur.data, sessione: cur.id, giorno: cur.giorno, serie: serie.sort((a, c) => a.n - c.n) };
+      b.ultime[k] = { esercizio: serie[0].esercizio, mono: Boolean(serie[0].mono), data: cur.data, sessione: cur.id, giorno: cur.giorno, serie: serie.sort((a, c) => a.n - c.n) };
     });
     if (state.recent) {
       const vol = curSets().filter(s => s.tipo !== 'riscaldamento').reduce((t, s) => t + s.carico * s.rip, 0);
       state.recent = [{ id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine: nowTime(),
-        serie: curSets().filter(s => s.tipo !== 'riscaldamento').length, esercizi: Object.keys(byEx), volume: Math.round(vol) },
+        serie: curSets().filter(s => s.tipo !== 'riscaldamento').length, esercizi: [...new Set(curSets().map(s => s.esercizio))], volume: Math.round(vol) },
       ...state.recent.filter(s => s.id !== cur.id)].slice(0, 30);
       store.set('recent', state.recent);
     }
@@ -343,16 +347,17 @@ function slots() {
   if (!cur) return [];
   const out = planOf(cur.programma, cur.giorno).map((p, i) => {
     const slot = 'p' + i;
-    return { slot, plan: p, orig: p.esercizio, nome: cur.swaps[slot] || p.esercizio, ordine: i + 1 };
+    const nome = cur.swaps[slot] || p.esercizio;
+    return { slot, plan: p, orig: p.esercizio, nome, mono: cur.swaps[slot] ? monoDef(nome) : Boolean(p.mono), ordine: i + 1 };
   });
   cur.extra.forEach((nome, i) => {
-    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, ordine: out.length + 1, extra: true });
+    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoDef(nome), ordine: out.length + 1, extra: true });
   });
   return out;
 }
 
-function lastOf(nome) {
-  const k = norm(nome);
+function lastOf(s) {
+  const k = vk(s.nome, s.mono);
   if (state.cur && state.cur.ultime[k]) return state.cur.ultime[k];
   const u = boot().ultime[k];
   return u && (!state.cur || u.sessione !== state.cur.id) ? u : null;
@@ -361,12 +366,12 @@ function lastOf(nome) {
 /** Le righe di un esercizio: le serie fatte oggi e quelle ancora da fare (rigate), già compilate. */
 function rowsOf(s) {
   const cur = state.cur;
-  const k = norm(s.nome);
-  const logged = curSets().filter(x => norm(x.esercizio) === k).sort((a, b) => a.n - b.n);
+  const k = vk(s.nome, s.mono);
+  const logged = curSets().filter(x => vk(x.esercizio, x.mono) === k).sort((a, b) => a.n - b.n);
   const serie = s.plan.serie || 3;
   const planned = serie + (s.plan.drop ? 1 : 0) + (cur.extraRows[s.slot] || 0);
   const count = Math.max(planned, ...logged.map(x => x.n), 0);
-  const last = lastOf(s.nome);
+  const last = lastOf(s);
   const lastNormal = last ? last.serie.filter(x => x.tipo !== 'riscaldamento' && x.tipo !== 'drop') : [];
   const lastDrop = last ? last.serie.find(x => x.tipo === 'drop') : null;
   const passo = passoOf(s.nome);
@@ -399,7 +404,7 @@ function rowsOf(s) {
 
 /** Suggerimento di progressione: tutte le serie dell'ultima volta al massimo del range → prova a salire. */
 function progressione(s) {
-  const last = lastOf(s.nome);
+  const last = lastOf(s);
   const max = s.plan.ripMax;
   if (!last || !max) return null;
   const normali = last.serie.filter(x => x.tipo === 'normale');
@@ -414,7 +419,7 @@ function logSet(s, row) {
   const set = {
     id: uid(), sessione: cur.id, data: cur.data, ora, giorno: cur.giorno, programma: cur.programma,
     esercizio: s.nome, n: row.n, carico: rq(row.set.carico), rip: Math.round(row.set.rip),
-    tipo: row.set.tipo, cedimento: row.set.cedimento, note: row.set.note || '', ordine: s.ordine,
+    tipo: row.set.tipo, cedimento: row.set.cedimento, note: row.set.note || '', ordine: s.ordine, mono: Boolean(s.mono),
   };
   state.sets.push(set);
   if (!cur.inizio) cur.inizio = ora;
@@ -601,7 +606,7 @@ function renderWorkout() {
 
 function exCard(s) {
   const ex = exOf(s.nome);
-  const last = lastOf(s.nome);
+  const last = lastOf(s);
   const rows = rowsOf(s);
   const p = s.plan;
   const range = p.ripMin && p.ripMax ? (p.ripMin === p.ripMax ? p.ripMin : `${p.ripMin}-${p.ripMax}`) : (p.ripMax || p.ripMin || '');
@@ -629,7 +634,7 @@ function exCard(s) {
   };
   return `<div class="card ex" data-slot="${s.slot}">
     <div class="ex-head">
-      <div class="ex-title"><h3>${esc(s.nome)}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
+      <div class="ex-title"><h3>${esc(s.nome)}${s.mono ? ' <span class="badge mono">mono</span>' : ''}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
       ${s.orig && s.nome !== s.orig ? `<div class="ex-sub">al posto di ${esc(s.orig)}, solo per oggi</div>` : ''}
       ${s.extra ? '<div class="ex-sub">aggiunto per oggi</div>' : ''}
       <div class="ex-meta">${esc(meta)}</div>
@@ -918,8 +923,8 @@ function openPicker({ title, sub = '', top = '', onPick, onMount }) {
 
 function pickExercise(s, nome) {
   const cur = state.cur;
-  const k = norm(nome);
-  if (!cur.ultime[k]) Object.assign(cur.ultime, snapshotLast([nome]));
+  // l'ultima volta di entrambe le varianti: per oggi vale quella predefinita dell'esercizio
+  Object.assign(cur.ultime, snapshotLast([{ nome, mono: false }, { nome, mono: true }].filter(x => !cur.ultime[vk(x.nome, x.mono)])));
   if (s) {
     if (s.extra) cur.extra[Number(s.slot.slice(1))] = nome;
     else if (s.orig && norm(nome) === norm(s.orig)) delete cur.swaps[s.slot];
@@ -997,13 +1002,15 @@ function renameLocal(old, nuovo) {
   const b = boot();
   b.programma.forEach(p => { if (norm(p.esercizio) === norm(old)) p.esercizio = nuovo; });
   const ko = norm(old), kn = norm(nuovo);
-  if (b.ultime[ko]) { b.ultime[kn] = { ...b.ultime[ko], esercizio: nuovo }; if (ko !== kn) delete b.ultime[ko]; }
+  ['', '|mono'].forEach(m => {
+    if (b.ultime[ko + m]) { b.ultime[kn + m] = { ...b.ultime[ko + m], esercizio: nuovo }; if (ko !== kn) delete b.ultime[ko + m]; }
+  });
   state.sets.forEach(s => { if (norm(s.esercizio) === ko) s.esercizio = nuovo; });
   const cur = state.cur;
   if (cur) {
     Object.keys(cur.swaps).forEach(k => { if (norm(cur.swaps[k]) === ko) cur.swaps[k] = nuovo; });
     cur.extra = cur.extra.map(n => (norm(n) === ko ? nuovo : n));
-    if (cur.ultime[ko]) { cur.ultime[kn] = cur.ultime[ko]; if (ko !== kn) delete cur.ultime[ko]; }
+    ['', '|mono'].forEach(m => { if (cur.ultime[ko + m]) { cur.ultime[kn + m] = cur.ultime[ko + m]; if (ko !== kn) delete cur.ultime[ko + m]; } });
   }
   saveCur();
 }
@@ -1077,7 +1084,8 @@ function openExerciseEdit(ex, pre = {}) {
     <label class="field">Passo − / + del carico (kg)
       <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
     </label>
-    <div class="opt-row"><button class="toggle blue${e.monolaterale ? ' on' : ''}" id="eeMono">Monolaterale</button></div>
+    <div class="opt-row"><button class="toggle blue${e.monolaterale ? ' on' : ''}" id="eeMono">Monolaterale</button>
+      <span class="muted small">di solito; nel programma lo scegli per ogni giorno</span></div>
     <label class="field">Note
       <input id="eeNote" type="text" autocomplete="off" value="${esc(e.note || '')}">
     </label>
@@ -1138,14 +1146,14 @@ function openExerciseEdit(ex, pre = {}) {
 /* Programmi */
 
 function itemOf(p) {
-  return { esercizio: p.esercizio, serie: p.serie, drop: p.drop, ripMin: p.ripMin, ripMax: p.ripMax, recupero: p.recupero, note: p.note || '' };
+  return { esercizio: p.esercizio, serie: p.serie, drop: p.drop, ripMin: p.ripMin, ripMax: p.ripMax, recupero: p.recupero, note: p.note || '', mono: Boolean(p.mono) };
 }
 function rangeTxt(p) {
   return p.ripMin && p.ripMax ? (p.ripMin === p.ripMax ? p.ripMin : `${p.ripMin}-${p.ripMax}`) : (p.ripMax || p.ripMin || '');
 }
 function rowMeta(p) {
   const r = rangeTxt(p);
-  return [`${p.serie || 3}${p.drop ? ' + drop' : ''}${r ? ' × ' + r : ''}`, p.recupero ? 'rec ' + fmtSec(p.recupero) : '', p.note || ''].filter(Boolean).join(' · ');
+  return [p.mono ? 'mono' : '', `${p.serie || 3}${p.drop ? ' + drop' : ''}${r ? ' × ' + r : ''}`, p.recupero ? 'rec ' + fmtSec(p.recupero) : '', p.note || ''].filter(Boolean).join(' · ');
 }
 
 /** Salva un giorno: subito sul telefono, poi nel foglio (sostituisce tutti gli esercizi di quel giorno). */
@@ -1207,7 +1215,7 @@ function openDayEditor(programma, giorno) {
       onPick: nome => {
         if (items.some(it => norm(it.esercizio) === norm(nome))) { toast(`${nome} c'è già in questo giorno`); return; }
         const last = items[items.length - 1];
-        items.push({ esercizio: nome, serie: 3, drop: false, ripMin: last ? last.ripMin : 8, ripMax: last ? last.ripMax : 12, recupero: null, note: '' });
+        items.push({ esercizio: nome, serie: 3, drop: false, ripMin: last ? last.ripMin : 8, ripMax: last ? last.ripMax : 12, recupero: null, note: '', mono: monoDef(nome) });
         saveDays(programma, { [giorno]: items });
         openRowEditor(programma, giorno, items.length - 1);
       },
@@ -1230,6 +1238,8 @@ function openRowEditor(programma, giorno, i) {
     <div class="qty-line"><span>Serie</span>
       <button class="qb" data-d="-1">−</button><b id="reSerie">${it.serie}</b><button class="qb" data-d="1">+</button>
       <button class="toggle blue${it.drop ? ' on' : ''}" id="reDrop">+ drop set</button></div>
+    <div class="opt-row"><button class="toggle blue${it.mono ? ' on' : ''}" id="reMono">Monolaterale</button>
+      <span class="muted small">un braccio o una gamba alla volta: storico e carichi separati</span></div>
     <div class="grid3">
       ${numField('reMin', 'Rip min', it.ripMin)}
       ${numField('reMax', 'Rip max', it.ripMax)}
@@ -1252,11 +1262,12 @@ function openRowEditor(programma, giorno, i) {
       b.onclick = () => { serie = Math.max(1, Math.min(10, serie + Number(b.dataset.d))); $('#reSerie', body).textContent = serie; };
     });
     $('#reDrop', body).onclick = e => e.currentTarget.classList.toggle('on');
+    $('#reMono', body).onclick = e => e.currentTarget.classList.toggle('on');
     const read = () => {
       const n = v => { const x = Math.round(numIn(v)); return x > 0 ? x : null; };
       let ripMin = n($('#reMin', body).value), ripMax = n($('#reMax', body).value);
       if (ripMin && ripMax && ripMin > ripMax) [ripMin, ripMax] = [ripMax, ripMin];
-      return { ...it, serie, drop: $('#reDrop', body).classList.contains('on'), ripMin, ripMax, recupero: n($('#reRec', body).value), note: $('#reNote', body).value.trim() };
+      return { ...it, serie, drop: $('#reDrop', body).classList.contains('on'), mono: $('#reMono', body).classList.contains('on'), ripMin, ripMax, recupero: n($('#reRec', body).value), note: $('#reNote', body).value.trim() };
     };
     $('#reDone', body).onclick = () => {
       const nuovo = read();
@@ -1293,7 +1304,7 @@ function openRowEditor(programma, giorno, i) {
       sub: `Nel programma ${programma}, ${giorno}. Serie, range e note restano.`,
       onPick: nome => {
         if (items.some((x, j) => j !== i && norm(x.esercizio) === norm(nome))) { toast(`${nome} c'è già in questo giorno`); return; }
-        items[i] = { ...read(), esercizio: nome };
+        items[i] = { ...read(), esercizio: nome, mono: monoDef(nome) };
         saveDays(programma, { [giorno]: items });
         openRowEditor(programma, giorno, i);
       },

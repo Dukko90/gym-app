@@ -18,9 +18,9 @@ index.html, app.js, sw.js                    apps-script/Code.gs          Scheda
 | Scheda del foglio | Contenuto |
 |---|---|
 | Dashboard | Programma attivo, ultimo allenamento, ultima volta di ogni giorno e, per ogni esercizio del programma attivo, ultimo carico × rip e record. Solo formule |
-| Programma | Una riga per esercizio: programma (A, B…), giorno, ordine, esercizio, serie, drop set, range di ripetizioni, recupero, note |
-| Esercizi | Database degli esercizi: gruppo, attrezzo, **passo** dei pulsanti − / + (vuoto = quello dell'attrezzo), monolaterale, note. Le colonne C e H:K (gruppo muscolare, ultima volta, record) sono formule |
-| Log | Una riga per serie: data, ora, sessione, giorno, esercizio, n° serie, carico, ripetizioni, tipo (normale / drop / riscaldamento), cedimento, note, ID, ordine. e1RM e volume (N:O) sono calcolati |
+| Programma | Una riga per esercizio: programma (A, B…), giorno, ordine, esercizio, serie, drop set, range di ripetizioni, recupero, note, monolaterale |
+| Esercizi | Database degli esercizi: gruppo, attrezzo, **passo** dei pulsanti − / + (vuoto = quello dell'attrezzo), monolaterale (quello predefinito quando lo aggiungi a un giorno), note. Le colonne C e H:K (gruppo muscolare, ultima volta, record) sono formule |
+| Log | Una riga per serie: data, ora, sessione, giorno, esercizio, n° serie, carico, ripetizioni, tipo (normale / drop / riscaldamento), cedimento, note, ID, ordine, monolaterale. e1RM e volume (O:P) sono calcolati |
 | Sessioni | Una riga per allenamento: ID, data, programma, giorno, inizio, fine, note |
 | Mesi, Archivio | Per la condensazione mensile (fase 5): riepiloghi per esercizio e righe del Log dei mesi chiusi |
 | Impostazioni | Programma attivo e recupero predefinito (celle gialle), elenco programmi e giorni, codici dei gruppi muscolari, passo predefinito per attrezzo |
@@ -48,6 +48,7 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 - **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo.
 - Nella scheda **Database**, sezione **Esercizi**: cerca per nome, filtra per gruppo muscolare, tocca un esercizio per cambiare nome, gruppo, attrezzo, passo, monolaterale e note. Rinominandolo, il nome cambia anche nei programmi e nelle serie già registrate. Un esercizio si elimina solo se non è in nessun programma.
 - Sezione **Programmi**: ogni programma con i suoi giorni. Toccando un giorno vedi i suoi esercizi: tocca un esercizio per serie, drop set, range, recupero, note, per sostituirlo, spostarlo in un altro giorno o toglierlo; tienilo premuto e trascinalo per cambiare l'ordine. **✎ modifica** cambia descrizione, rende attivo o elimina il programma (non quello attivo); **+ Programma** ne crea uno nuovo, vuoto o copiato da un altro.
+- **Monolaterale** vale per la riga del programma, non per l'esercizio: lo stesso esercizio può essere a un braccio/gamba in un giorno e a due in un altro (interruttore nell'editor della riga, etichetta *mono* sulla card). Le serie lo ricordano (Log, colonna N), così ultima volta, suggerimento di carico e storico non mescolano le due varianti.
 - Il pallino in alto a destra: verde = sincronizzato, giallo = modifiche in coda, rosso = offline. Senza rete le serie restano sul telefono e partono da sole appena torna; una serie non ancora arrivata al foglio ha un puntino giallo accanto al numero.
 - Gli aggiornamenti dell'app arrivano da soli alla prima apertura con la rete; la versione è in fondo alle Impostazioni.
 
@@ -77,22 +78,22 @@ Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così i
 |---|---|---|
 | `ping` | | Verifica URL e token |
 | `bootstrap` | | Impostazioni, programmi, giorni, gruppi, attrezzi, esercizi, programma completo, **le serie dell'ultima volta per ogni esercizio** (cercate anche nell'Archivio), ultima data di ogni giorno per programma, ultime 5 sessioni |
-| `addSets` | `sets: [{ id, sessione, data, ora, giorno, programma, esercizio, n, carico, rip, tipo, cedimento, note, ordine }]` | Registra le serie. Idempotente sull'`id` (un ritentativo non crea doppioni); crea la sessione in Sessioni se manca |
+| `addSets` | `sets: [{ id, sessione, data, ora, giorno, programma, esercizio, n, carico, rip, tipo, cedimento, note, ordine, mono }]` | Registra le serie. Idempotente sull'`id` (un ritentativo non crea doppioni); crea la sessione in Sessioni se manca |
 | `updateSet` | `id` + campi da cambiare | Modifica una serie, anche archiviata |
 | `deleteSet` | `id` | Elimina una serie (`false` se non c'era più) |
 | `saveSession` | `session: { id, data, programma, giorno, inizio, fine, note }` | Crea o aggiorna una sessione (solo i campi mandati); se cambi data o giorno si aggiornano anche le sue serie |
 | `deleteSession` | `id` | Elimina la sessione e tutte le sue serie |
 | `session` | `id` | Una sessione con le sue serie |
 | `sessions` | `limit`, `offset` | Elenco delle sessioni dalla più recente, con serie, esercizi e volume |
-| `history` | `esercizio`, `limit` | Storico di un esercizio per sessione (carico massimo, miglior e1RM, volume) e record di sempre |
+| `history` | `esercizio`, `limit`, `mono?` | Storico di un esercizio per sessione (carico massimo, miglior e1RM, volume) e record di sempre. Con `mono` solo le serie a un braccio/gamba (`true`) o a due (`false`) |
 | `saveExercise` | `vecchioNome?`, `esercizio: { nome, gruppo, attrezzo, passo, monolaterale, note, nuovo }` | Crea o modifica un esercizio. Rinominandolo, il nome cambia anche in Programma, Log e Archivio |
 | `deleteExercise` | `nome` | Elimina un esercizio dal database (rifiuta se è ancora in un programma; le serie registrate restano) |
 | `setPasso` | `nome`, `passo` | Passo dei pulsanti − / + per un esercizio (vuoto = predefinito dell'attrezzo) |
-| `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo. Con la sola `descrizione` cambia la descrizione |
+| `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note, mono }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo. Con la sola `descrizione` cambia la descrizione |
 | `deleteProgram` | `programma` | Elimina un programma e i suoi esercizi (rifiuta quello attivo) |
 | `setSettings` | `programmaAttivo?`, `recupero?` | Cambia programma attivo e recupero predefinito (Impostazioni B2, B3) |
 
-Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K, Log N:O, Dashboard) restano formule. Quando una scheda si allunga, bande e formati si allargano con lei.
+Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K, Log O:P, Dashboard) restano formule. Quando una scheda si allunga, bande e formati si allargano con lei.
 
 ## Sicurezza
 
