@@ -6,7 +6,7 @@ Web app installabile (PWA) per segnare gli allenamenti in palestra dal telefono,
 - L'app legge e scrive tramite un piccolo backend Apps Script legato al foglio.
 - Funziona anche offline: le serie vanno in coda e partono appena torna la rete.
 
-Stato: **app base** (fase 3): schermata Allenamento, Storico essenziale, Impostazioni. Storico completo con grafici e gestione del programma dall'app arriveranno dopo.
+Stato: **fase 4**: Allenamento, Storico con grafici e correzione delle serie, Database (esercizi e programmi), Impostazioni. Prossima fase: condensazione mensile dei dati vecchi.
 
 ## Come è fatto
 
@@ -49,6 +49,8 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 - Nella scheda **Database**, sezione **Esercizi**: cerca per nome, filtra per gruppo muscolare, tocca un esercizio per cambiare nome, gruppo, attrezzo, passo, monolaterale e note. Rinominandolo, il nome cambia anche nei programmi e nelle serie già registrate. Un esercizio si elimina solo se non è in nessun programma.
 - Sezione **Programmi**: ogni programma con i suoi giorni. Toccando un giorno vedi i suoi esercizi: tocca un esercizio per serie, drop set, range, recupero, note, per sostituirlo, spostarlo in un altro giorno o toglierlo; tienilo premuto e trascinalo per cambiare l'ordine. **✎ modifica** cambia descrizione, rende attivo o elimina il programma (non quello attivo); **+ Programma** ne crea uno nuovo, vuoto o copiato da un altro.
 - **Monolaterale** vale per la riga del programma, non per l'esercizio: lo stesso esercizio può essere a un braccio/gamba in un giorno e a due in un altro (interruttore nell'editor della riga, etichetta *mono* sulla card). Le serie lo ricordano (Log, colonna N), così ultima volta, suggerimento di carico e storico non mescolano le due varianti.
+- Scheda **Storico**, sezione **Allenamenti**: tocca un allenamento per vederne le serie divise per esercizio. Tocca una serie per correggere carico, ripetizioni, tipo, cedimento e note, o per eliminarla (con Annulla). In fondo, **Elimina allenamento** cancella la sessione e tutte le sue serie dal foglio. L'allenamento in corso si modifica solo dalla schermata Allenamento.
+- **Storico di un esercizio** (da *Storico* nel dettaglio, dalla sezione **Esercizi**, o toccando il nome di un esercizio durante l'allenamento): record di 1RM stimato e carico massimo, grafico dell'1RM stimato per allenamento (tocca il grafico per i valori) ed elenco delle sessioni. Se l'hai fatto sia a due sia a un braccio/gamba, il selettore Bilaterale | Monolaterale mostra le due varianti separate. 1RM stimato = carico × (1 + ripetizioni / 30), senza le serie di riscaldamento.
 - Il pallino in alto a destra: verde = sincronizzato, giallo = modifiche in coda, rosso = offline. Senza rete le serie restano sul telefono e partono da sole appena torna; una serie non ancora arrivata al foglio ha un puntino giallo accanto al numero.
 - Gli aggiornamenti dell'app arrivano da soli alla prima apertura con la rete; la versione è in fondo alle Impostazioni.
 

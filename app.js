@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.4';
+const APP_VERSION = '2026-11-30.5';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -40,6 +40,10 @@ const state = {
   timer: store.get('timer', null),   // recupero: { end, total, label }
   view: 'workout',
   dbTab: store.get('dbTab', 'ex'), // Database: 'ex' esercizi, 'prog' programmi
+  histTab: store.get('histTab', 'sess'), // Storico: 'sess' allenamenti, 'ex' esercizi
+  recentTotal: 0,
+  recentAt: 0,
+  bootStale: false, // una modifica dallo storico cambia le "ultime volte": le rileggo a coda vuota
   dbCat: '',
   inflight: null,
   syncing: false,
@@ -256,6 +260,7 @@ async function flush() {
         else if (op.type === 'deleteExercise') await api('deleteExercise', { nome: op.nome });
         else if (op.type === 'program') await api('saveProgram', { programma: op.programma, giorni: op.giorni, descrizione: op.descrizione });
         else if (op.type === 'deleteProgram') await api('deleteProgram', { programma: op.programma });
+        else if (op.type === 'deleteSession') await api('deleteSession', { id: op.id });
         if (op.type === 'add') batch.forEach(o => { const s = state.sets.find(x => x.id === o.set.id); if (s) s.synced = true; });
         done(batch);
         store.set('sets', state.sets);
@@ -276,7 +281,8 @@ async function flush() {
     state.inflight = null;
     state.syncing = false;
     updateSyncDot();
-    if (!editing()) render();
+    if (state.bootStale && !state.outbox.length) { state.bootStale = false; loadBoot(); }
+    else if (!editing()) render();
   }
 }
 
@@ -677,7 +683,7 @@ function exCard(s) {
   };
   return `<div class="card ex" data-slot="${s.slot}">
     <div class="ex-head">
-      <div class="ex-title"><h3>${esc(s.nome)}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
+      <div class="ex-title"><h3 data-act="hist">${esc(s.nome)}</h3><button class="pill" data-act="swap">✎ cambia</button></div>
       ${monoSeg('', s.mono, true)}
       ${s.orig && s.nome !== s.orig ? `<div class="ex-sub">al posto di ${esc(s.orig)}, solo per oggi</div>` : ''}
       ${s.extra ? '<div class="ex-sub">aggiunto per oggi</div>' : ''}
@@ -721,6 +727,7 @@ function bindWorkout() {
     if (!s) return;
     const rows = rowsOf(s);
     $('[data-act="swap"]', card).onclick = () => openExercisePicker(s);
+    $('[data-act="hist"]', card).onclick = () => openExerciseHistory(s.nome, s.mono);
     $('[data-act="addset"]', card).onclick = () => {
       state.cur.extraRows[s.slot] = (state.cur.extraRows[s.slot] || 0) + 1;
       saveCur();
@@ -1532,27 +1539,382 @@ function setupListDrag(list, rowSel, onDrop) {
 /* ------------------------------------------------------------------ */
 
 let recentLoading = false;
-async function renderHistory() {
+const sessCache = {}; // id → { session, serie } letti dal foglio
+const histCache = {}; // norm(nome) → sessioni dell'esercizio (risposta di history)
+
+/** 1RM stimato (Epley), come la colonna O del Log. */
+function e1rm(carico, rip) { return rip > 0 && carico > 0 ? Math.round(carico * (1 + rip / 30) * 10) / 10 : 0; }
+/** "42,5 × 10/10/9*": il carico si ripete solo quando cambia. */
+function setsTxt(serie) {
+  return serie.filter(x => x.tipo !== 'riscaldamento')
+    .map((x, i, a) => (i === 0 || x.carico !== a[i - 1].carico ? fmtN(x.carico) + ' × ' : '') + x.rip + (x.cedimento ? '*' : '')).join('/');
+}
+/** Le modifiche ancora in coda valgono già: le applico ai dati letti dal foglio. */
+function applyPending(serie) {
+  let out = serie.map(s => ({ ...s }));
+  state.outbox.forEach(o => {
+    if (o.type === 'update') { const s = out.find(x => x.id === o.id); if (s) Object.assign(s, o.patch); }
+    else if (o.type === 'delete') out = out.filter(x => x.id !== o.id);
+  });
+  return out;
+}
+function tipoLabel(t) { return t === 'drop' ? 'Drop set' : t === 'riscaldamento' ? 'Riscaldamento' : 'Normale'; }
+
+function renderHistory() {
+  $$('#histSeg button').forEach(b => b.classList.toggle('on', b.dataset.t === state.histTab));
+  if (state.histTab === 'ex') { renderHistExercises(); return; }
+  drawSessions();
+  if (Date.now() - (state.recentAt || 0) > 30000) refreshSessions();
+}
+
+function sessRow(s) {
+  const live = state.cur && s.id === state.cur.id;
+  return `<button class="li sess" data-id="${esc(s.id)}">
+      <span class="nm"><b>${esc(prettyDate(s.data))} · ${esc(s.giorno || 'libero')}</b><small>Programma ${esc(s.programma || '–')}${s.inizio ? ' · ' + esc(s.inizio) + (s.fine ? '–' + esc(s.fine) : '') : ''}${live ? ' · in corso' : ''}</small></span>
+      <span class="r"><b>${s.serie || 0} serie</b><small>${s.volume ? fmtN(s.volume) + ' kg' : ''}</small></span><span class="chev">›</span></button>`;
+}
+
+function drawSessions() {
   const list = state.recent || [];
-  $('#histList').innerHTML = list.length ? list.map(s => `<div class="li sess">
-      <span><b>${esc(prettyDate(s.data))} · ${esc(s.giorno)}</b><small>Programma ${esc(s.programma)}${s.inizio ? ' · ' + esc(s.inizio) + (s.fine ? '–' + esc(s.fine) : '') : ''}</small></span>
-      <span><b>${s.serie || 0} serie</b><small>${s.volume ? fmtN(s.volume) + ' kg' : ''}</small></span></div>`).join('')
-    : '<p class="muted">Ancora nessun allenamento.</p>';
+  const more = state.recentTotal && state.recentTotal > list.length;
+  $('#histBody').innerHTML = `<div class="card list" id="histList">${list.length ? list.map(sessRow).join('') : '<p class="muted">Ancora nessun allenamento.</p>'}</div>
+    ${more ? '<button class="btn ghost" id="histMore">Carica altri</button>' : ''}`;
+  $$('#histList .sess').forEach(b => { b.onclick = () => openSessionDetail(b.dataset.id); });
+  const m = $('#histMore');
+  if (m) m.onclick = () => refreshSessions(list.length);
+}
+
+async function refreshSessions(offset = 0) {
   if (recentLoading || !configured() || !navigator.onLine) return;
   recentLoading = true;
   try {
-    const data = await api('sessions', { limit: 30 });
-    state.recent = data.sessioni;
+    const data = await api('sessions', { limit: 30, offset });
+    const via = s => !state.outbox.some(o => o.type === 'deleteSession' && o.id === s.id);
+    const prima = state.recent || [];
+    state.recent = offset ? prima.concat(data.sessioni.filter(s => via(s) && !prima.some(x => x.id === s.id))) : data.sessioni.filter(via);
+    state.recentTotal = data.totale;
+    state.recentAt = Date.now();
     store.set('recent', state.recent);
   } catch { /* resta la copia sul telefono */ }
   recentLoading = false;
-  if (state.view === 'history') {
-    const l = state.recent;
-    $('#histList').innerHTML = l.length ? l.map(s => `<div class="li sess">
-      <span><b>${esc(prettyDate(s.data))} · ${esc(s.giorno)}</b><small>Programma ${esc(s.programma)}${s.inizio ? ' · ' + esc(s.inizio) + (s.fine ? '–' + esc(s.fine) : '') : ''}</small></span>
-      <span><b>${s.serie || 0} serie</b><small>${s.volume ? fmtN(s.volume) + ' kg' : ''}</small></span></div>`).join('')
-      : '<p class="muted">Ancora nessun allenamento.</p>';
+  if (state.view === 'history' && state.histTab !== 'ex') drawSessions();
+}
+
+function renderHistExercises() {
+  if (!$('#hxQ')) {
+    $('#histBody').innerHTML = `<div class="card"><input class="search" id="hxQ" type="search" placeholder="Cerca esercizio" autocomplete="off"></div>
+      <div class="card list" id="hxList"></div>`;
+    $('#hxQ').oninput = drawHistExercises;
   }
+  drawHistExercises();
+}
+function drawHistExercises() {
+  const words = norm($('#hxQ').value).split(' ').filter(Boolean);
+  const list = boot().esercizi.filter(e => e.ultimaData)
+    .filter(e => words.every(w => norm(e.nome + ' ' + e.gruppoMuscolare).includes(w)))
+    .sort((a, b) => (a.ultimaData < b.ultimaData ? 1 : a.ultimaData > b.ultimaData ? -1 : a.nome.localeCompare(b.nome, 'it')));
+  $('#hxList').innerHTML = list.map(e => `<button class="li db-item" data-n="${esc(e.nome)}">
+      <span class="nm"><div>${esc(e.nome)}</div><div class="meta">${esc(e.gruppoMuscolare || '')}</div></span>
+      <span class="meta right">${esc(relDay(e.ultimaData))}</span><span class="chev">›</span></button>`).join('')
+    || '<p class="muted">Nessun esercizio con allenamenti registrati.</p>';
+  $$('#hxList .db-item').forEach(b => { b.onclick = () => openExerciseHistory(b.dataset.n); });
+}
+
+/* ---------- dettaglio di un allenamento ---------- */
+
+function showSessionDetail(id) {
+  openSheet(`<div id="sdBox" data-id="${esc(id)}"></div>`, () => drawSessionDetail(id));
+}
+async function openSessionDetail(id) {
+  showSessionDetail(id);
+  if (!configured() || !navigator.onLine) return;
+  try {
+    const d = await api('session', { id });
+    sessCache[id] = { session: d.session, serie: d.serie };
+  } catch (err) {
+    if (!sessCache[id]) sessCache[id] = { error: err.message };
+  }
+  drawSessionDetail(id);
+}
+
+function sessionSummary(serie) {
+  const valide = serie.filter(s => s.tipo !== 'riscaldamento');
+  return { serie: valide.length, volume: Math.round(valide.reduce((t, s) => t + s.carico * s.rip, 0)) };
+}
+
+function drawSessionDetail(id) {
+  const box = $('#sdBox');
+  if (!box || box.dataset.id !== id) return;
+  const meta = (state.recent || []).find(s => s.id === id) || {};
+  const c = sessCache[id];
+  const ses = Object.assign({}, meta, (c && c.session) || {});
+  const live = state.cur && state.cur.id === id;
+  const serie = c && c.serie ? applyPending(c.serie) : null;
+  const sum = serie ? sessionSummary(serie) : meta;
+  const sub = [`Programma ${ses.programma || '–'}`, ses.inizio ? ses.inizio + (ses.fine ? '–' + ses.fine : '') : '',
+    sum.serie !== undefined ? `${sum.serie} serie` : '', sum.volume ? fmtN(sum.volume) + ' kg' : ''].filter(Boolean).join(' · ');
+  let html = `<h2>${esc(ses.giorno || 'Allenamento')} · ${esc(prettyDate(ses.data))}</h2><p class="sheet-sub">${esc(sub)}</p>`;
+  if (!serie) {
+    html += `<p class="muted">${c && c.error ? 'Non riesco a leggere le serie: ' + esc(c.error)
+      : configured() && navigator.onLine ? 'Carico le serie dal foglio…' : 'Serve la rete per leggere le serie dal foglio.'}</p>`;
+    box.innerHTML = html;
+    return;
+  }
+  if (live) html += '<p class="muted small">È l\'allenamento in corso: le serie le modifichi dalla schermata Allenamento.</p>';
+  const gruppi = [];
+  serie.forEach(s => {
+    const k = vk(s.esercizio, s.mono);
+    let g = gruppi.find(x => x.k === k);
+    if (!g) { g = { k, nome: s.esercizio, mono: Boolean(s.mono), serie: [] }; gruppi.push(g); }
+    g.serie.push(s);
+  });
+  html += gruppi.map(g => `<div class="sd-ex"><b>${esc(g.nome)}</b>${g.mono ? '<span class="tag-mono">Monolaterale</span>' : ''}
+      <button class="pill" data-hist="${esc(g.nome)}" data-mono="${g.mono ? 1 : 0}">Storico</button></div>
+    <div class="sd-list">${g.serie.sort((a, b) => a.n - b.n).map(s => {
+      const label = s.tipo === 'drop' ? 'D' : s.tipo === 'riscaldamento' ? 'R' : s.n;
+      const tags = [s.tipo !== 'normale' ? tipoLabel(s.tipo).toLowerCase() : '', s.cedimento ? 'cedimento' : '', s.note || ''].filter(Boolean).join(' · ');
+      return `<button class="set-li" data-id="${esc(s.id)}"${live ? ' disabled' : ''}><span class="n${s.cedimento ? ' ced' : ''}">${label}</span>
+        <span class="v">${fmtN(s.carico)} kg × ${s.rip}</span><span class="t">${esc(tags)}</span>${live ? '' : '<span class="chev">›</span>'}</button>`;
+    }).join('')}</div>`).join('') || '<p class="muted">Nessuna serie.</p>';
+  if (!live) html += '<div style="height:16px"></div><button class="btn danger" id="sdDel">Elimina allenamento</button>';
+  box.innerHTML = html;
+  $$('[data-hist]', box).forEach(b => { b.onclick = () => openExerciseHistory(b.dataset.hist, b.dataset.mono === '1'); });
+  if (live) return;
+  $$('.set-li', box).forEach(b => { b.onclick = () => openSetEdit(id, serie.find(s => s.id === b.dataset.id)); });
+  $('#sdDel', box).onclick = () => {
+    openSheet(`<h2>Eliminare l'allenamento?</h2>
+      <p class="confirm-text">${esc(ses.giorno || 'Allenamento')} di ${esc(prettyDate(ses.data).toLowerCase())}: spariscono la sessione e tutte le sue ${serie.length} serie, anche dal foglio. Non si può annullare.</p>
+      <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn danger" id="cYes">Elimina</button></div>`, b2 => {
+      $('#cNo', b2).onclick = () => showSessionDetail(id);
+      $('#cYes', b2).onclick = () => {
+        queue({ type: 'deleteSession', id });
+        delete sessCache[id];
+        state.recent = (state.recent || []).filter(s => s.id !== id);
+        if (state.recentTotal) state.recentTotal--;
+        store.set('recent', state.recent);
+        dopoModificaStorico();
+        closeSheet();
+        toast('Allenamento eliminato');
+        render();
+      };
+    });
+  };
+}
+
+/** Dopo una modifica dallo storico: riepilogo aggiornato, cache degli esercizi da rileggere, ultime volte da ricaricare. */
+function dopoModificaStorico(sessId) {
+  const c = sessId && sessCache[sessId];
+  if (c && c.serie) {
+    const r = (state.recent || []).find(s => s.id === sessId);
+    if (r) { Object.assign(r, sessionSummary(applyPending(c.serie))); store.set('recent', state.recent); }
+  }
+  Object.keys(histCache).forEach(k => delete histCache[k]);
+  state.bootStale = true;
+  flush();
+}
+
+function openSetEdit(sessId, set) {
+  if (!set) return;
+  openSheet(`<h2>${esc(set.esercizio)} · serie ${set.n}</h2>
+    <p class="sheet-sub">${esc(prettyDate(set.data))}${set.mono ? ' · monolaterale' : ''}</p>
+    <div class="grid2">
+      <label class="field">Carico (kg)<input id="seCar" type="text" inputmode="decimal" autocomplete="off" value="${fmtN(set.carico)}"></label>
+      <label class="field">Ripetizioni<input id="seRip" type="text" inputmode="numeric" autocomplete="off" value="${set.rip}"></label>
+    </div>
+    <div class="field">Tipo
+      <div class="seg" id="seTipo">${['normale', 'drop', 'riscaldamento'].map(t => `<button type="button" data-t="${t}" class="${set.tipo === t ? 'on' : ''}">${tipoLabel(t)}</button>`).join('')}</div>
+    </div>
+    <div class="opt-row"><button class="toggle${set.cedimento ? ' on' : ''}" id="seCed">Cedimento</button></div>
+    <label class="field">Note<input id="seNote" type="text" autocomplete="off" value="${esc(set.note || '')}"></label>
+    <button class="btn" id="seSave">Salva</button>
+    <div style="height:10px"></div>
+    <div class="row-btns"><button class="btn ghost" id="seBack">Indietro</button><button class="btn danger" id="seDel">Elimina serie</button></div>`, body => {
+    ['#seCar', '#seRip'].forEach(s => selectOnFocus($(s, body)));
+    let tipo = set.tipo;
+    $$('#seTipo button', body).forEach(b => { b.onclick = () => { tipo = b.dataset.t; $$('#seTipo button', body).forEach(x => x.classList.toggle('on', x === b)); }; });
+    $('#seCed', body).onclick = e => e.currentTarget.classList.toggle('on');
+    $('#seBack', body).onclick = () => showSessionDetail(sessId);
+    $('#seSave', body).onclick = () => {
+      const carico = rq(numIn($('#seCar', body).value));
+      const rip = Math.round(numIn($('#seRip', body).value));
+      if (carico < 0 || rip < 0) { toast('Carico e ripetizioni non possono essere negativi'); return; }
+      const nuovo = { carico, rip, tipo, cedimento: $('#seCed', body).classList.contains('on'), note: $('#seNote', body).value.trim() };
+      const patch = {};
+      Object.keys(nuovo).forEach(k => { if (nuovo[k] !== (k === 'note' ? set.note || '' : set[k])) patch[k] = nuovo[k]; });
+      if (Object.keys(patch).length) {
+        queue({ type: 'update', id: set.id, patch });
+        const c = sessCache[sessId];
+        const orig = c && c.serie && c.serie.find(s => s.id === set.id);
+        if (orig) Object.assign(orig, patch);
+        dopoModificaStorico(sessId);
+        toast('Serie aggiornata');
+      }
+      showSessionDetail(sessId);
+    };
+    $('#seDel', body).onclick = () => {
+      const c = sessCache[sessId];
+      const meta = (state.recent || []).find(s => s.id === sessId) || {};
+      queue({ type: 'delete', id: set.id });
+      if (c && c.serie) c.serie = c.serie.filter(s => s.id !== set.id);
+      dopoModificaStorico(sessId);
+      showSessionDetail(sessId);
+      toast(`Serie ${set.n} eliminata`, {
+        label: 'Annulla',
+        fn: () => {
+          const del = state.outbox.find(o => free(o) && o.type === 'delete' && o.id === set.id);
+          if (del) { state.outbox = state.outbox.filter(o => o !== del); saveOutbox(); }
+          else queue({ type: 'add', set: { ...set, programma: meta.programma || '' } });
+          if (c && c.serie && !c.serie.some(s => s.id === set.id)) c.serie.push(set);
+          dopoModificaStorico(sessId);
+          if ($('#sdBox')) drawSessionDetail(sessId);
+        },
+      });
+    };
+  });
+}
+
+/* ---------- storico di un esercizio ---------- */
+
+async function openExerciseHistory(nome, mono) {
+  const k = norm(nome);
+  let variante = mono;
+  const show = () => drawExerciseHistory(nome, variante, v => { variante = v; show(); });
+  openSheet(`<div id="ehBox" data-k="${esc(k)}"></div>`, () => show());
+  if (!configured() || !navigator.onLine) return;
+  try {
+    const d = await api('history', { esercizio: nome, limit: 500 });
+    histCache[k] = d.sessioni;
+  } catch (err) {
+    if (!histCache[k]) histCache[k] = { error: err.message };
+  }
+  const box = $('#ehBox');
+  if (box && box.dataset.k === k) show();
+}
+
+/** Le sessioni di una variante (mono o bi), dalla più recente, con i numeri che servono. */
+function variantSessions(sessioni, mono) {
+  const out = [];
+  sessioni.forEach(x => {
+    const serie = applyPending(x.serie).filter(s => Boolean(s.mono) === mono).sort((a, b) => a.n - b.n);
+    if (!serie.length) return;
+    const valide = serie.filter(s => s.tipo !== 'riscaldamento');
+    let top = null;
+    valide.forEach(s => { const e = e1rm(s.carico, s.rip); if (!top || e > top.e1rm) top = { e1rm: e, carico: s.carico, rip: s.rip }; });
+    out.push({
+      sessione: x.sessione, data: x.data, giorno: x.giorno, serie,
+      top, maxCarico: valide.reduce((m, s) => Math.max(m, s.carico), 0),
+      volume: Math.round(valide.reduce((t, s) => t + s.carico * s.rip, 0)),
+    });
+  });
+  return out.sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
+}
+
+function drawExerciseHistory(nome, variante, setVariante) {
+  const box = $('#ehBox');
+  if (!box) return;
+  const ex = exOf(nome);
+  const data = histCache[norm(nome)];
+  let html = `<h2>${esc(ex ? ex.nome : nome)}</h2><p class="sheet-sub">${esc([ex && ex.gruppoMuscolare, ex && ex.attrezzo].filter(Boolean).join(' · ') || 'Storico')}</p>`;
+  if (!Array.isArray(data)) {
+    html += `<p class="muted">${data && data.error ? 'Non riesco a leggere lo storico: ' + esc(data.error)
+      : configured() && navigator.onLine ? 'Carico lo storico dal foglio…' : 'Serve la rete per leggere lo storico dal foglio.'}</p>`;
+    box.innerHTML = html;
+    return;
+  }
+  const per = { bi: variantSessions(data, false), mono: variantSessions(data, true) };
+  const ci = [per.bi.length ? false : null, per.mono.length ? true : null].filter(v => v !== null);
+  if (!ci.length) { box.innerHTML = html + '<p class="muted">Ancora nessuna serie registrata.</p>'; return; }
+  if (variante === undefined || !ci.includes(variante)) {
+    variante = ci.length === 1 ? ci[0] : (per.mono[0].data > per.bi[0].data);
+  }
+  const rows = variante ? per.mono : per.bi;
+  if (ci.length === 2) html += monoSeg('ehMono', variante);
+  else if (variante) html += '<span class="tag-mono">Monolaterale</span>';
+  let recE = null, recC = null;
+  rows.forEach(r => {
+    if (r.top && (!recE || r.top.e1rm > recE.e1rm)) recE = { ...r.top, data: r.data };
+    r.serie.filter(s => s.tipo !== 'riscaldamento').forEach(s => {
+      if (!recC || s.carico > recC.carico || (s.carico === recC.carico && s.rip > recC.rip)) recC = { carico: s.carico, rip: s.rip, data: r.data };
+    });
+  });
+  const giorno = d => parseDate(d).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
+  html += `<div class="stats">
+      <div class="stat"><small>Record 1RM stimato</small><b>${recE ? fmtN(recE.e1rm) + ' kg' : '–'}</b><span>${recE ? `${fmtN(recE.carico)} × ${recE.rip} · ${esc(giorno(recE.data))}` : ''}</span></div>
+      <div class="stat"><small>Carico massimo</small><b>${recC ? fmtN(recC.carico) + ' kg' : '–'}</b><span>${recC ? `× ${recC.rip} · ${esc(giorno(recC.data))}` : ''}</span></div>
+    </div>
+    <div class="chart-title">1RM stimato per allenamento (kg)</div>
+    <div class="chart" id="ehChart"></div>
+    <div class="sec-label">${rows.length} ${rows.length === 1 ? 'allenamento' : 'allenamenti'}</div>
+    <div class="card list eh-list">${rows.map(r => `<button class="li sess" data-s="${esc(r.sessione)}">
+        <span class="nm"><b>${esc(prettyDate(r.data))} · ${esc(r.giorno || 'libero')}</b><small>${esc(setsTxt(r.serie))}</small></span>
+        <span class="r"><b>${r.top ? fmtN(r.top.e1rm) : '–'}</b><small>1RM stim.</small></span><span class="chev">›</span></button>`).join('')}</div>`;
+  box.innerHTML = html;
+  const seg = $('#ehMono', box);
+  if (seg) bindMonoSeg(seg, v => setVariante(v));
+  $$('.eh-list .sess', box).forEach(b => { b.onclick = () => openSessionDetail(b.dataset.s); });
+  // un punto per giorno: se quel giorno l'hai fatto due volte conta la sessione migliore
+  const perGiorno = {};
+  rows.forEach(r => { if (r.top && (!perGiorno[r.data] || r.top.e1rm > perGiorno[r.data].top.e1rm)) perGiorno[r.data] = r; });
+  const pts = Object.values(perGiorno).sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
+  drawChart($('#ehChart', box), pts, variante ? 'var(--mono)' : 'var(--bi)', recE);
+}
+
+/** Valori "tondi" per la griglia: passo 1, 2, 2,5 o 5 per una potenza di 10. */
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+  const f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+}
+
+/** Linea dell'1RM stimato nel tempo (una sola serie, un solo asse). Tocco/trascino: valore della sessione più vicina. */
+function drawChart(el, pts, color, rec) {
+  if (!el) return;
+  if (!pts.length) { el.innerHTML = '<p class="muted small">Solo serie di riscaldamento: niente da disegnare.</p>'; return; }
+  const W = Math.max(260, Math.round(el.clientWidth || 320)), H = 180, L = 40, R = 14, T = 14, B = 24;
+  const ys = pts.map(p => p.top.e1rm);
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  const span = Math.max(hi - lo, hi * 0.08, 2);
+  const step = niceStep(span / 3);
+  lo = Math.max(0, Math.floor((lo - span * 0.2) / step) * step);
+  hi = Math.ceil((hi + span * 0.2) / step) * step;
+  const t = p => parseDate(p.data).getTime();
+  const t0 = t(pts[0]), t1 = t(pts[pts.length - 1]);
+  const x = p => (t1 === t0 ? (L + W - R) / 2 : L + (t(p) - t0) / (t1 - t0) * (W - L - R));
+  const y = v => T + (hi - v) / (hi - lo || 1) * (H - T - B);
+  const giorno = d => parseDate(d).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
+  let g = '';
+  for (let v = lo; v <= hi + 1e-9; v += step) {
+    g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="ax">${fmtN(rq(v))}</text>`;
+  }
+  const xl = [pts[0]].concat(pts.length > 1 ? [pts[pts.length - 1]] : []);
+  g += xl.map((p, i) => `<text x="${x(p)}" y="${H - 6}" text-anchor="${pts.length === 1 ? 'middle' : i === 0 ? 'start' : 'end'}" class="ax">${esc(giorno(p.data))}</text>`).join('');
+  const path = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p).toFixed(1)},${y(p.top.e1rm).toFixed(1)}`).join('');
+  const last = pts[pts.length - 1];
+  const isRec = p => rec && p.top.e1rm === rec.e1rm && p.data === rec.data;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="1RM stimato per allenamento: da ${fmtN(pts[0].top.e1rm)} a ${fmtN(last.top.e1rm)} kg">
+      ${g}
+      <line class="cross" x1="0" x2="0" y1="${T}" y2="${H - B}" visibility="hidden"/>
+      <path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      ${pts.map(p => `<circle cx="${x(p)}" cy="${y(p.top.e1rm)}" r="${isRec(p) ? 5.5 : 4}" fill="${color}" class="dot"/>`).join('')}
+      <text x="${Math.min(x(last), W - R)}" y="${y(last.top.e1rm) - 10}" text-anchor="${pts.length === 1 ? 'middle' : 'end'}" class="lbl">${fmtN(last.top.e1rm)}</text>
+    </svg><div class="tip" hidden></div>
+    ${pts.length === 1 ? '<p class="muted small">Con il prossimo allenamento vedi l\'andamento.</p>' : ''}`;
+  const svg = $('svg', el), tip = $('.tip', el), cross = $('.cross', el);
+  const pick = ev => {
+    const r = svg.getBoundingClientRect();
+    const px = (ev.clientX - r.left) * (W / r.width);
+    let best = pts[0];
+    pts.forEach(p => { if (Math.abs(x(p) - px) < Math.abs(x(best) - px)) best = p; });
+    const cx = x(best);
+    cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
+    tip.innerHTML = `<b>${fmtN(best.top.e1rm)} kg</b>${isRec(best) ? ' · record' : ''}<br>${esc(prettyDate(best.data))} · ${fmtN(best.top.carico)} × ${best.top.rip}`;
+    tip.hidden = false;
+    const left = cx * (r.width / W);
+    tip.style.left = Math.max(70, Math.min(r.width - 70, left)) + 'px';
+  };
+  svg.addEventListener('pointerdown', pick);
+  svg.addEventListener('pointermove', ev => { if (ev.pointerType === 'mouse' || ev.buttons) pick(ev); });
+  svg.addEventListener('pointerleave', () => { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); });
 }
 
 function renderSettings() {
@@ -1595,6 +1957,9 @@ function bind() {
   $('#timer').onclick = () => openTimer();
   $$('#dbSeg button').forEach(b => {
     b.onclick = () => { state.dbTab = b.dataset.t; store.set('dbTab', state.dbTab); $('#dbBody').innerHTML = ''; renderDb(); };
+  });
+  $$('#histSeg button').forEach(b => {
+    b.onclick = () => { state.histTab = b.dataset.t; store.set('histTab', state.histTab); $('#histBody').innerHTML = ''; renderHistory(); };
   });
 
   $('#cfgSave').onclick = async () => {
