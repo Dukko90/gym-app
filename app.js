@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.9';
+const APP_VERSION = '2026-11-30.10';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -379,36 +379,12 @@ function slots() {
     const slot = 'p' + i;
     const nome = cur.swaps[slot] || p.esercizio;
     const def = cur.swaps[slot] ? monoDef(nome) : Boolean(p.mono);
-    return { slot, plan: p, orig: p.esercizio, nome, mono: monoBi(nome) && monoOggi(slot, def), ordine: i + 1 };
+    return { slot, plan: p, orig: p.esercizio, nome, mono: monoBi(nome) && def, ordine: i + 1 };
   });
   cur.extra.forEach((nome, i) => {
-    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoBi(nome) && monoOggi('x' + i, monoDef(nome)), ordine: out.length + 1, extra: true });
+    out.push({ slot: 'x' + i, plan: { serie: 3, drop: false, ripMin: null, ripMax: null, recupero: null, note: '' }, orig: null, nome, mono: monoDef(nome), ordine: out.length + 1, extra: true });
   });
   return out;
-}
-
-/** Monolaterale scelto per oggi nel cambio esercizio, altrimenti quello del programma/esercizio. */
-function monoOggi(slot, def) {
-  const m = state.cur && state.cur.monos ? state.cur.monos[slot] : undefined;
-  return m === undefined ? def : m;
-}
-
-/** Cambia monolaterale per oggi su un esercizio; le serie già fatte lo seguono (anche nel foglio). */
-function setMonoOggi(s, mono) {
-  const cur = state.cur;
-  if (Boolean(s.mono) === mono) return;
-  const k = vk(s.nome, s.mono);
-  curSets().filter(x => vk(x.esercizio, x.mono) === k).forEach(x => {
-    x.mono = mono;
-    queue({ type: 'update', id: x.id, patch: { mono } });
-  });
-  cur.monos = cur.monos || {};
-  cur.monos[s.slot] = mono;
-  if (!cur.ultime[vk(s.nome, mono)]) Object.assign(cur.ultime, snapshotLast([{ nome: s.nome, mono }]));
-  s.mono = mono;
-  saveCur();
-  render();
-  flush();
 }
 
 function lastOf(s) {
@@ -930,18 +906,14 @@ function openSetSheet(s, row) {
 /** Scelta di un esercizio: per cambiarne uno solo per oggi (s) o aggiungerne uno (s = null). */
 function openExercisePicker(s) {
   const restore = s && s.orig && s.nome !== s.orig;
-  let scelto; // monolaterale toccato qui: vale anche per l'esercizio che scegli dopo
   openPicker({
     title: s ? `Cambia ${s.nome}` : 'Aggiungi un esercizio',
     sub: "Vale solo per l'allenamento di oggi: il programma non cambia.",
-    top: (s && monoBi(s.nome) ? `<div class="field">Oggi ${monoSeg('exMono', s.mono)}</div>` : '')
-      + (restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : ''),
-    onPick: nome => { pickExercise(s, nome, scelto); closeSheet(); },
+    top: (restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : ''),
+    onPick: nome => { pickExercise(s, nome); closeSheet(); },
     onMount: body => {
       const r = $('#exRestore', body);
-      if (r) r.onclick = () => { pickExercise(s, s.orig, scelto); closeSheet(); };
-      const m = $('#exMono', body);
-      if (m) bindMonoSeg(m, mono => { scelto = mono; setMonoOggi(s, mono); });
+      if (r) r.onclick = () => { pickExercise(s, s.orig); closeSheet(); };
     },
   });
 }
@@ -985,24 +957,18 @@ function openPicker({ title, sub = '', top = '', onPick, onMount }) {
   });
 }
 
-function pickExercise(s, nome, mono) {
+function pickExercise(s, nome) {
   const cur = state.cur;
-  cur.monos = cur.monos || {};
   // l'ultima volta di entrambe le varianti: per oggi vale quella predefinita dell'esercizio
   Object.assign(cur.ultime, snapshotLast([{ nome, mono: false }, { nome, mono: true }].filter(x => !cur.ultime[vk(x.nome, x.mono)])));
   if (s) {
-    const stesso = norm(nome) === norm(s.nome);
     if (s.extra) cur.extra[Number(s.slot.slice(1))] = nome;
     else if (s.orig && norm(nome) === norm(s.orig)) delete cur.swaps[s.slot];
     else cur.swaps[s.slot] = nome;
-    // esercizio nuovo: parte dal suo predefinito, a meno che tu non abbia scelto qui
-    if (mono !== undefined) cur.monos[s.slot] = mono;
-    else if (!stesso) delete cur.monos[s.slot];
     // le bozze dell'esercizio di prima non valgono per quello nuovo
     Object.keys(cur.drafts).forEach(d => { if (d.startsWith(s.slot + '|')) delete cur.drafts[d]; });
   } else {
     cur.extra.push(nome);
-    delete cur.monos['x' + (cur.extra.length - 1)];
   }
   saveCur();
   render();
@@ -1130,6 +1096,12 @@ function renderDbExList() {
   $$('#dbList .db-item').forEach(el => { el.onclick = () => openExerciseEdit(exOf(el.dataset.n)); });
 }
 
+function latTxt(on) {
+  return on
+    ? 'Si può fare a due lati o a un lato solo. Nel programma scegli Bilaterale o Monolaterale per ogni giorno: ultima volta e record restano separati.'
+    : 'Si fa sempre allo stesso modo, a due lati (come bilanciere o trazioni) o a un lato solo (come Kroc Row). Ha un solo valore, senza scelta tra Bilaterale e Monolaterale.';
+}
+
 /** Scheda di un esercizio: nuovo (ex = null) o da modificare. */
 function openExerciseEdit(ex, pre = {}) {
   const b = boot();
@@ -1158,7 +1130,7 @@ function openExerciseEdit(ex, pre = {}) {
     </label>
     <div class="field">Lateralità
       <div class="opt-row"><button class="toggle lat${mb0 ? ' on' : ''}" id="eeMonoBi">${mb0 ? 'Svincolata' : 'Vincolata'}</button></div>
-      <span class="muted small">svincolata: in allenamento e nel programma scegli Bilaterale o Monolaterale, con ultima volta e record separati. Vincolata (bilanciere, trazioni, esercizi già a un braccio): conta solo il bilaterale</span>
+      <span class="muted small" id="eeLatTxt">${latTxt(mb0)}</span>
     </div>
     ${ex ? '<div id="eeStats"></div>' : ''}
     <label class="field">Note
@@ -1170,7 +1142,7 @@ function openExerciseEdit(ex, pre = {}) {
     const mbBtn = $('#eeMonoBi', body);
     let variante = ex ? monoDef(ex.nome) : false;
     const stats = () => { if (ex) drawExStats(ex.nome, mbBtn.classList.contains('on'), variante, v => { variante = v; stats(); }); };
-    mbBtn.onclick = () => { const on = mbBtn.classList.toggle('on'); mbBtn.textContent = on ? 'Svincolata' : 'Vincolata'; stats(); };
+    mbBtn.onclick = () => { const on = mbBtn.classList.toggle('on'); mbBtn.textContent = on ? 'Svincolata' : 'Vincolata'; $('#eeLatTxt', body).textContent = latTxt(on); stats(); };
     stats();
     if (ex) loadHist(ex.nome).then(stats);
     $('#eeAttr', body).onchange = () => {
