@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.5';
+const APP_VERSION = '2026-11-30.6';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -665,7 +665,7 @@ function exCard(s) {
     ex && ex.gruppoMuscolare ? ex.gruppoMuscolare : '',
   ].filter(Boolean).join(' · ');
   const lastTxt = last
-    ? `Ultima volta ${last.serie.filter(x => x.tipo !== 'riscaldamento').map((x, i, a) => (i === 0 || x.carico !== a[i - 1].carico ? fmtN(x.carico) + ' × ' : '') + x.rip + (x.cedimento ? '*' : '')).join('/')} · ${esc(relDay(last.data))}`
+    ? (last.partenza ? `Partenza ${setsTxt(last.serie)}` : `Ultima volta ${setsTxt(last.serie)} · ${esc(relDay(last.data))}`)
     : '<span class="none">Prima volta</span>';
   const prog = progressione(s);
   const setRow = r => {

@@ -24,7 +24,7 @@ index.html, app.js, sw.js                    apps-script/Code.gs          Scheda
 | Sessioni | Una riga per allenamento: ID, data, programma, giorno, inizio, fine, note |
 | Mesi, Archivio | Per la condensazione mensile (fase 5): riepiloghi per esercizio e righe del Log dei mesi chiusi |
 | Impostazioni | Programma attivo e recupero predefinito (celle gialle), elenco programmi e giorni, codici dei gruppi muscolari, passo predefinito per attrezzo |
-| Storico importato | I valori vecchi senza data della scheda originale, solo da consultare |
+| Valori di partenza | Stesse colonne del Log: i carichi importati dalla scheda originale. Precompilano la prima volta di ogni esercizio (sulla card: *Partenza …*) ma non sono storico: niente sessioni, record né grafici. Lo storico parte dal 30/11/2026 |
 
 ## Pubblicazione dell'app
 
@@ -43,7 +43,7 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 - **− / +** cambiano carico (passo dell'esercizio, o quello del suo attrezzo: 2,5 kg bilanciere, 2 kg manubri…) e ripetizioni senza aprire la tastiera; toccando il numero lo scrivi a mano (il valore si seleziona, così lo sostituisci).
 - **✓** registra la serie così com'è e fa partire il **recupero** in alto (quello dell'esercizio nella scheda Programma, altrimenti quello predefinito), con vibrazione alla fine. Toccando il timer: − / + 15 s o ferma. Un altro ✓ su una serie fatta la toglie (con Annulla).
 - Toccando il **numero della serie** (o tenendo premuta la riga) scegli normale / drop set / riscaldamento, segni il **cedimento** (pallino rosso) e aggiungi una nota.
-- Sotto il nome: le serie dell'ultima volta (`*` = cedimento) e, se le hai chiuse tutte al massimo del range, il suggerimento **prova … kg**.
+- Sotto il nome: le serie dell'ultima volta (o *Partenza* se dal 30/11/2026 non l'hai ancora fatto) (`*` = cedimento) e, se le hai chiuse tutte al massimo del range, il suggerimento **prova … kg**.
 - **✎ cambia** sostituisce un esercizio solo per oggi; **+ Esercizio per oggi** ne aggiunge uno; **+ Serie** aggiunge una riga. Il programma nel foglio non cambia. Da qui puoi anche creare un esercizio nuovo: finisce nella scheda Esercizi.
 - **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo.
 - Nella scheda **Database**, sezione **Esercizi**: cerca per nome, filtra per gruppo muscolare, tocca un esercizio per cambiare nome, gruppo, attrezzo, passo, monolaterale e note. Rinominandolo, il nome cambia anche nei programmi e nelle serie già registrate. Un esercizio si elimina solo se non è in nessun programma.

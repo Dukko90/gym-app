@@ -16,6 +16,9 @@ const SH = {
   LOG: 'Log',
   SESSIONI: 'Sessioni',
   ARCHIVIO: 'Archivio', // le righe del Log dei mesi condensati (fase 5), stesse colonne
+  // I carichi con cui riparti: precompilano la prima volta di ogni esercizio, ma non sono storico
+  // (niente sessioni, record, grafici). Stesse colonne del Log; può non esistere.
+  PARTENZA: 'Valori di partenza',
   IMPOSTAZIONI: 'Impostazioni',
 };
 // Fuso orario: quello del foglio. Le ore (Inizio, Fine, Ora) sono date del 1899 e vanno lette
@@ -445,8 +448,11 @@ function logRows_() {
 }
 
 /** Archivio: può non esistere ancora (si crea con la condensazione). */
-function archivioRows_() {
-  const s = ss_().getSheetByName(SH.ARCHIVIO);
+function archivioRows_() { return righeOpzionali_(SH.ARCHIVIO); }
+/** Valori di partenza: solo per precompilare, mai nello storico. */
+function partenzaRows_() { return righeOpzionali_(SH.PARTENZA); }
+function righeOpzionali_(nome) {
+  const s = ss_().getSheetByName(nome);
   const last = s ? lastRow_(s) : 1;
   if (last < 2) return { sheet: s, rows: [] };
   return { sheet: s, rows: s.getRange(2, 1, last - 1, logCols_(s)).getValues() };
@@ -563,6 +569,10 @@ function ultime_(es) {
     ultimeDa_(archivioRows_().rows, arch);
     Object.keys(arch).forEach(k => { if (!out[k]) out[k] = arch[k]; });
   }
+  // esercizi mai fatti da quando c'è lo storico: si riparte dai valori di partenza
+  const part = {};
+  ultimeDa_(partenzaRows_().rows, part);
+  Object.keys(part).forEach(k => { if (!out[k]) out[k] = Object.assign(part[k], { partenza: true }); });
   Object.keys(out).forEach(k => out[k].serie.sort((a, b) => a.n - b.n));
   return out;
 }
@@ -930,6 +940,7 @@ function rinomina_(vecchio, nuovo) {
   sostituisci(sheet_(SH.PROGRAMMA), 4);
   sostituisci(sheet_(SH.LOG), L.ES + 1);
   sostituisci(ss_().getSheetByName(SH.ARCHIVIO), L.ES + 1);
+  sostituisci(ss_().getSheetByName(SH.PARTENZA), L.ES + 1);
 }
 
 /** Elimina un esercizio dal database. Le serie già registrate restano nel Log. */
