@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.8';
+const APP_VERSION = '2026-11-30.9';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -1121,7 +1121,7 @@ function renderDbExList() {
     .sort((x, y) => x.nome.localeCompare(y.nome, 'it'));
   $('#dbCount').textContent = `${list.length} ${list.length === 1 ? 'esercizio' : 'esercizi'}`;
   $('#dbList').innerHTML = list.map(e => {
-    const meta = [e.gruppoMuscolare, e.attrezzo, e.passo ? `passo ${fmtN(e.passo)} kg` : '', monoBi(e.nome) ? 'mono/bi' : ''].filter(Boolean).join(' · ');
+    const meta = [e.gruppoMuscolare, e.attrezzo, e.passo ? `passo ${fmtN(e.passo)} kg` : '', monoBi(e.nome) ? 'lateralità svincolata' : ''].filter(Boolean).join(' · ');
     const n = usageOf(e.nome).length;
     return `<button class="li db-item" data-n="${esc(e.nome)}">
       <span class="nm"><div>${esc(e.nome)}</div><div class="meta">${esc(meta || 'da completare')}</div></span>
@@ -1156,9 +1156,9 @@ function openExerciseEdit(ex, pre = {}) {
     <label class="field">Passo − / + del carico (kg)
       <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
     </label>
-    <div class="field">Mono/bi
-      <div class="opt-row"><button class="toggle blue${mb0 ? ' on' : ''}" id="eeMonoBi">A due lati o a uno</button></div>
-      <span class="muted small">acceso: in allenamento e nel programma scegli Bilaterale o Monolaterale, con ultima volta e record separati. Spento per bilanciere, trazioni o esercizi già a un braccio</span>
+    <div class="field">Lateralità
+      <div class="opt-row"><button class="toggle lat${mb0 ? ' on' : ''}" id="eeMonoBi">${mb0 ? 'Svincolata' : 'Vincolata'}</button></div>
+      <span class="muted small">svincolata: in allenamento e nel programma scegli Bilaterale o Monolaterale, con ultima volta e record separati. Vincolata (bilanciere, trazioni, esercizi già a un braccio): conta solo il bilaterale</span>
     </div>
     ${ex ? '<div id="eeStats"></div>' : ''}
     <label class="field">Note
@@ -1170,7 +1170,7 @@ function openExerciseEdit(ex, pre = {}) {
     const mbBtn = $('#eeMonoBi', body);
     let variante = ex ? monoDef(ex.nome) : false;
     const stats = () => { if (ex) drawExStats(ex.nome, mbBtn.classList.contains('on'), variante, v => { variante = v; stats(); }); };
-    mbBtn.onclick = () => { mbBtn.classList.toggle('on'); stats(); };
+    mbBtn.onclick = () => { const on = mbBtn.classList.toggle('on'); mbBtn.textContent = on ? 'Svincolata' : 'Vincolata'; stats(); };
     stats();
     if (ex) loadHist(ex.nome).then(stats);
     $('#eeAttr', body).onchange = () => {
@@ -1868,7 +1868,8 @@ function drawExerciseHistory(nome, variante, setVariante) {
     box.innerHTML = html;
     return;
   }
-  const per = { bi: variantSessions(data, false), mono: variantSessions(data, true) };
+  // lateralità vincolata: contano solo i dati del bilaterale
+  const per = { bi: variantSessions(data, false), mono: monoBi(nome) ? variantSessions(data, true) : [] };
   const ci = [per.bi.length ? false : null, per.mono.length ? true : null].filter(v => v !== null);
   if (!ci.length) { box.innerHTML = html + '<p class="muted">Ancora nessuna serie registrata.</p>'; return; }
   if (variante === undefined || !ci.includes(variante)) {

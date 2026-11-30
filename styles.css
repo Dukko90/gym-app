@@ -466,3 +466,6 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 .ee-stats { margin: 8px 0 10px; }
 .ee-stats .stat b { font-size: 17px; }
 #eeStats { margin-bottom: 14px; }
+/* Lateralità: vincolata (spento) ben leggibile, svincolata (acceso) piena */
+.toggle.lat { color: var(--text); border-color: color-mix(in srgb, var(--text) 60%, transparent); }
+.toggle.lat.on { background: var(--accent); border-color: var(--accent); color: #fff; }
