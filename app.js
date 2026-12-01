@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-01.4';
+const APP_VERSION = '2026-12-01.5';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -288,8 +288,11 @@ function queue(op) {
     const prev = state.outbox.find(o => free(o) && o.type === 'settings');
     if (prev) {
       const volumi = prev.patch.volumi && op.patch.volumi ? { ...prev.patch.volumi, ...op.patch.volumi } : null;
+      const attrezzi = prev.patch.attrezzi && op.patch.attrezzi
+        ? [...prev.patch.attrezzi.filter(a => !op.patch.attrezzi.some(b => norm(b.nome) === norm(a.nome))), ...op.patch.attrezzi] : null;
       Object.assign(prev.patch, op.patch);
       if (volumi) prev.patch.volumi = volumi;
+      if (attrezzi) prev.patch.attrezzi = attrezzi;
       saveOutbox();
       return;
     }
@@ -2173,7 +2176,14 @@ function openSummary(r) {
 /* ------------------------------------------------------------------ */
 
 /** Peso del bilanciere per un esercizio (quello scelto da te, o quello dell'attrezzo); null = non è col bilanciere. */
-function barDef(nome) { const ex = exOf(nome); const d = ex ? BARRA_DEF[norm(ex.attrezzo)] : undefined; return d === undefined ? null : d; }
+function barDef(nome) {
+  const ex = exOf(nome);
+  if (!ex || !ex.attrezzo) return null;
+  const a = (boot().attrezzi || []).find(x => norm(x.nome) === norm(ex.attrezzo));
+  if (a && 'barra' in a) return a.barra === null || a.barra === undefined ? null : Number(a.barra); // dal foglio (Impostazioni N)
+  const d = BARRA_DEF[norm(ex.attrezzo)]; // script di prima: valori predefiniti
+  return d === undefined ? null : d;
+}
 function barOf(nome) {
   const def = barDef(nome);
   if (def === null) return null;
@@ -2211,7 +2221,7 @@ function openPlates(s) {
     <label class="field">Peso del bilanciere (kg)
       <input id="plBar" type="text" inputmode="decimal" autocomplete="off" value="${fmtN(barOf(s.nome))}">
     </label>
-    <p class="muted small pl-note">Vale per questo esercizio (${esc(ex ? ex.attrezzo : '')}: ${fmtN(def)} kg di base).</p>
+    <p class="muted small pl-note">Vale solo per questo esercizio. Base per ${esc(ex ? ex.attrezzo : '')}: ${fmtN(def)} kg (si cambia in Impostazioni → Attrezzi).</p>
     <div class="field">Dischi che hai in palestra
       <div class="chips wrap" id="plSet">${DISCHI_TUTTI.map(d => `<button class="chip${state.dischi.dischi.includes(d) ? ' on' : ''}" data-d="${d}">${fmtN(d)}</button>`).join('')}</div>
     </div>`, body => {
@@ -2532,6 +2542,50 @@ function bilancioHtml(sets, sessions) {
 /* Backup del foglio                                                   */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Attrezzi: passo predefinito e peso del bilanciere                   */
+/* ------------------------------------------------------------------ */
+
+/** Peso del bilanciere di un attrezzo: dal foglio, altrimenti quello predefinito (script di prima). */
+function barraAttrezzo(a) { return 'barra' in a ? a.barra ?? null : BARRA_DEF[norm(a.nome)] ?? null; }
+
+function drawAttrezzi() {
+  const box = $('#attrList');
+  if (!box) return;
+  const list = state.boot ? boot().attrezzi || [] : [];
+  if (!list.length) { box.innerHTML = `<p class="muted small">${state.boot ? 'Nessun attrezzo in Impostazioni.' : 'Prima collega lo script.'}</p>`; return; }
+  box.innerHTML = list.map(a => {
+    const bar = barraAttrezzo(a);
+    return `<div class="attr-row" data-n="${esc(a.nome)}"><span>${esc(a.nome)}</span>
+      <input class="qv" data-f="passo" inputmode="decimal" autocomplete="off" value="${a.passo ? fmtN(a.passo) : ''}" placeholder="${fmtN(PASSO_DEF)}" aria-label="Passo ${esc(a.nome)}">
+      <input class="qv" data-f="barra" inputmode="decimal" autocomplete="off" value="${bar !== null ? fmtN(bar) : ''}" placeholder="—" aria-label="Bilanciere ${esc(a.nome)}"></div>`;
+  }).join('');
+  $$('input', box).forEach(i => { selectOnFocus(i); i.addEventListener('keydown', e => { if (e.key === 'Enter') i.blur(); }); });
+}
+
+function saveAttrezzi() {
+  if (!state.boot) { toast('Prima collega lo script'); return; }
+  const cambi = [];
+  const nuovi = [];
+  for (const r of $$('#attrList .attr-row')) {
+    const a = (boot().attrezzi || []).find(x => x.nome === r.dataset.n);
+    if (!a) continue;
+    const val = f => { const t = $(`input[data-f="${f}"]`, r).value.trim(); return t === '' ? null : rq(numIn(t)); };
+    const passo = val('passo'), barra = val('barra');
+    if ((passo !== null && passo <= 0) || (barra !== null && barra < 0)) { toast(`Valore non valido per ${a.nome}`); return; }
+    if (passo !== (a.passo || null) || barra !== barraAttrezzo(a)) cambi.push({ nome: a.nome, passo, barra });
+    nuovi.push([a, passo, barra]);
+  }
+  if (!cambi.length) { toast('Niente da salvare'); return; }
+  nuovi.forEach(([a, passo, barra]) => { a.passo = passo; a.barra = barra; });
+  boot().esercizi.forEach(fillExercise); // il passo effettivo degli esercizi senza passo proprio
+  saveBoot();
+  queue({ type: 'settings', patch: { attrezzi: cambi } });
+  flush();
+  toast('Attrezzi salvati');
+  drawAttrezzi();
+}
+
 function drawBackup() {
   const info = $('#backupInfo');
   if (!info) return;
@@ -2571,6 +2625,7 @@ function renderSettings() {
     $('#setProg').innerHTML = b.programmi.map(p => `<option value="${esc(p.codice)}"${p.codice === activeProgram() ? ' selected' : ''}>${esc(p.codice)}${p.descrizione ? ' · ' + esc(p.descrizione) : ''}</option>`).join('');
     $('#setRec').value = String(recuperoDef());
   }
+  if (!editing()) drawAttrezzi();
   drawBackup();
   $('#appVersion').textContent = APP_VERSION;
 }
@@ -2646,6 +2701,7 @@ function bind() {
   };
   $('#syncNow').onclick = () => { flush(); loadBoot(true); };
   $('#backupNow').onclick = () => backupNow();
+  $('#attrSave').onclick = () => saveAttrezzi();
 
   window.addEventListener('online', () => { updateSyncDot(); flush(); });
   window.addEventListener('offline', updateSyncDot);

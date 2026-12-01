@@ -370,20 +370,30 @@ function blocchi_(idx) {
 
 /**
  * Impostazioni: A:B valori (B2 programma attivo, B3 recupero), D:E programmi,
- * G giorni, I:J codici dei gruppi muscolari, L:M passo predefinito per attrezzo,
- * O:R serie a settimana per gruppo (O codice, P nome = formula, Q minimo, R massimo; può mancare).
+ * G giorni, I:J codici dei gruppi muscolari, L:M passo predefinito per attrezzo, N peso del bilanciere,
+ * poi la tabella delle serie a settimana per gruppo (codice, nome = formula, minimo, massimo).
+ * Le colonne N e della tabella si trovano dall'intestazione: possono mancare o spostarsi.
  */
-const IMP_VOL = 14; // indice della colonna O
+const IMP_BARRA = 'Bilanciere (kg)';
+const IMP_VOL_MIN = 'Serie min / sett.';
+/** Posizione delle colonne facoltative dall'intestazione: { barra, volCod, volMin } (-1 = assente). */
+function layoutImp_(header) {
+  const h = header.map(x => String(x || '').trim());
+  const min = h.indexOf(IMP_VOL_MIN);
+  return { barra: h.indexOf(IMP_BARRA), volCod: min >= 2 ? min - 2 : -1, volMin: min };
+}
 function impostazioni_() {
   const s = sheet_(SH.IMPOSTAZIONI);
-  const nCol = Math.min(s.getMaxColumns(), IMP_VOL + 4);
-  const v = s.getRange(1, 1, Math.max(s.getLastRow(), 3), nCol).getValues().slice(1);
+  const nCol = Math.min(s.getMaxColumns(), 40);
+  const all = s.getRange(1, 1, Math.max(s.getLastRow(), 3), nCol).getValues();
+  const lay = layoutImp_(all[0]);
+  const v = all.slice(1);
   const col = (c, d) => v.filter(r => String(r[c]).trim() !== '').map(r => ({ a: String(r[c]).trim(), b: r[d] }));
   const vol = {};
-  if (nCol >= IMP_VOL + 4) {
+  if (lay.volMin >= 0) {
     v.forEach(r => {
-      const c = String(r[IMP_VOL] || '').trim();
-      if (c) vol[key_(c)] = { min: numOrNull_(r[IMP_VOL + 2]), max: numOrNull_(r[IMP_VOL + 3]) };
+      const c = String(r[lay.volCod] || '').trim();
+      if (c) vol[key_(c)] = { min: numOrNull_(r[lay.volMin]), max: numOrNull_(r[lay.volMin + 1]) };
     });
   }
   const gruppi = col(8, 9).map(x => {
@@ -392,13 +402,16 @@ function impostazioni_() {
     if (f) { g.min = f.min; g.max = f.max; }
     return g;
   });
-  const attrezzi = col(11, 12).map(x => ({ nome: x.a, passo: numOrNull_(x.b) }));
+  const attrezzi = v.filter(r => String(r[11]).trim() !== '').map(r => ({
+    nome: String(r[11]).trim(), passo: numOrNull_(r[12]), barra: lay.barra >= 0 ? numOrNull_(r[lay.barra]) : null,
+  }));
   const gruppoNome = {};
   gruppi.forEach(g => { gruppoNome[key_(g.codice)] = g.nome; });
   const passoAttrezzo = {};
   attrezzi.forEach(a => { passoAttrezzo[key_(a.nome)] = a.passo; });
   return {
     sheet: s,
+    layout: lay,
     programmaAttivo: String(v[0][1] || '').trim(),
     recupero: num_(v[1][1]) || 120,
     programmi: col(3, 4).map(x => ({ codice: x.a, descrizione: String(x.b || '').trim() })),
@@ -1208,16 +1221,44 @@ function setSettings_(req) {
     imp.sheet.getRange('B3').setValue(r);
     imp.recupero = r;
   }
-  if (req.volumi && typeof req.volumi === 'object') setVolumi_(imp.sheet, req.volumi);
+  if (req.volumi && typeof req.volumi === 'object') setVolumi_(imp, req.volumi);
+  if (Array.isArray(req.attrezzi)) setAttrezzi_(imp, req.attrezzi);
   return { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero };
 }
 
 /**
- * Serie a settimana per gruppo: { codice: { min, max } } → Impostazioni O:R.
- * Aggiorna la riga del gruppo (o ne aggiunge una in fondo alla tabella); P è una formula e non si tocca.
+ * Passo predefinito e peso del bilanciere per attrezzo: [{ nome, passo, barra }] → Impostazioni M e N.
+ * Solo gli attrezzi che ci sono già (L); un campo non mandato resta com'era.
  */
-function setVolumi_(s, volumi) {
-  if (s.getMaxColumns() < IMP_VOL + 4) s.insertColumnsAfter(s.getMaxColumns(), IMP_VOL + 4 - s.getMaxColumns());
+function setAttrezzi_(imp, list) {
+  const s = imp.sheet;
+  const last = Math.max(s.getLastRow(), 2);
+  const nomi = s.getRange(2, 12, last - 1, 1).getValues().map(r => key_(r[0]));
+  list.forEach(a => {
+    const i = nomi.indexOf(key_(a && a.nome));
+    if (i < 0) throw new Error('Attrezzo sconosciuto: ' + (a && a.nome));
+    const row = i + 2;
+    const num = (v, nome) => {
+      const n = numOrNull_(v);
+      if (n !== null && n < 0) throw new Error(nome + ' negativo per ' + a.nome);
+      return n === null || n === 0 && nome === 'Passo' ? '' : n;
+    };
+    if (a.passo !== undefined) s.getRange(row, 13).setValue(num(a.passo, 'Passo'));
+    if (a.barra !== undefined) {
+      if (imp.layout.barra < 0) throw new Error('Nel foglio manca la colonna "' + IMP_BARRA + '" in Impostazioni');
+      s.getRange(row, imp.layout.barra + 1).setValue(num(a.barra, 'Bilanciere'));
+    }
+  });
+}
+
+/**
+ * Serie a settimana per gruppo: { codice: { min, max } } → tabella in Impostazioni (trovata dall'intestazione).
+ * Aggiorna la riga del gruppo (o ne aggiunge una in fondo alla tabella); il nome è una formula e non si tocca.
+ */
+function setVolumi_(imp, volumi) {
+  const s = imp.sheet;
+  if (imp.layout.volMin < 0) throw new Error('Nel foglio manca la tabella "' + IMP_VOL_MIN + '" in Impostazioni');
+  const IMP_VOL = imp.layout.volCod;
   const last = Math.max(s.getLastRow(), 2);
   const codici = s.getRange(2, IMP_VOL + 1, last - 1, 1).getValues().map(r => key_(r[0]));
   let fine = codici.reduce((m, c, i) => (c ? i + 2 : m), 1);

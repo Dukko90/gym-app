@@ -551,3 +551,13 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 .vol-row:nth-child(even) { background: var(--zebra); }
 .vol-row .qv { border: 1px solid var(--line); background: var(--card); max-width: none; }
 #eeSec .chip:disabled { opacity: .35; }
+
+/* Impostazioni: attrezzi */
+.attr-head, .attr-row { display: grid; grid-template-columns: 1fr 84px 84px; align-items: center; gap: 8px; }
+.attr-head { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .02em; padding: 0 10px 4px; }
+.attr-head span:not(:first-child) { text-align: center; }
+.attr-list { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: 10px; }
+.attr-row { padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.attr-row:last-child { border-bottom: 0; }
+.attr-row:nth-child(even) { background: var(--zebra); }
+.attr-row .qv { border: 1px solid var(--line); background: var(--card); max-width: none; }
