@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-01.1';
+const APP_VERSION = '2026-12-01.2';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -127,7 +127,7 @@ function recuperoDef() { return Number(boot().impostazioni.recupero) || RECUPERO
 function exOf(nome) { return boot().esercizi.find(e => norm(e.nome) === norm(nome)) || null; }
 function passoOf(nome) { const e = exOf(nome); return (e && e.passo) || PASSO_DEF; }
 /** Esercizio che si fa sia a due lati sia a uno: solo lui ha il selettore Bilaterale | Monolaterale. */
-function monoBi(nome) { const e = exOf(nome); return Boolean(e && (e.monoBi !== undefined ? e.monoBi : e.monolaterale)); }
+function monoBi(nome) { const e = exOf(nome); return Boolean(e && e.monoBi); }
 /** Variante con cui parte quando lo aggiungi a un giorno o per oggi: l'ultima che hai fatto, altrimenti bilaterale. */
 function monoDef(nome) {
   if (!monoBi(nome)) return false;
@@ -1084,8 +1084,7 @@ function addExerciseLocal(f) {
   const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monoBi: Boolean(f.monoBi), note: f.note || '', ultimaData: '' });
   boot().esercizi.push(e);
   saveBoot();
-  // monolaterale = stesso campo per lo script di prima
-  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, monolaterale: e.monoBi, note: e.note, nuovo: true } });
+  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, note: e.note, nuovo: true } });
   flush();
   return e;
 }
@@ -1228,7 +1227,7 @@ function openExerciseEdit(ex, pre = {}) {
         fillExercise(ex);
         if (old !== nome) renameLocal(old, nome);
         saveBoot();
-        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, monolaterale: f.monoBi, note: f.note } });
+        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, note: f.note } });
         flush();
         toast('Esercizio salvato');
       }
