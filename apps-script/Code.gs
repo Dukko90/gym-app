@@ -99,8 +99,9 @@ function test() {
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
 
-function doGet(e) {
-  return handle_((e && e.parameter) || {});
+/** Solo POST: in GET il token finirebbe nell'indirizzo (cronologia, log). */
+function doGet() {
+  return json_({ ok: false, error: 'Usa una richiesta POST' });
 }
 
 function doPost(e) {
@@ -144,8 +145,6 @@ function handle_(req) {
         return json_({ ok: true, esercizio: withLock_(() => saveExercise_(req.vecchioNome, req.esercizio || {})) });
       case 'deleteExercise':
         return json_({ ok: true, deleted: withLock_(() => deleteExercise_(req.nome)) });
-      case 'setPasso':
-        return json_({ ok: true, esercizio: withLock_(() => setPasso_(req.nome, req.passo)) });
       case 'saveProgram':
         return json_({ ok: true, programma: withLock_(() => saveProgram_(req.programma, req.giorni || {}, req.descrizione)) });
       case 'deleteProgram':
@@ -207,32 +206,22 @@ function withLock_(fn) {
   }
 }
 
-function num_(v) {
-  if (v === '' || v === null || v === undefined) return 0;
-  const n = typeof v === 'number' ? v : Number(String(v).replace(',', '.'));
-  return isFinite(n) ? n : 0;
-}
-
-/** Numero o null se la cella/il campo è vuoto. */
+/** Numero o null se la cella/il campo è vuoto (accetta anche la virgola). */
 function numOrNull_(v) {
   if (v === '' || v === null || v === undefined) return null;
   const n = typeof v === 'number' ? v : Number(String(v).replace(',', '.'));
   return isFinite(n) ? n : null;
 }
 
-function round1_(n) {
-  return Math.round(n * 10) / 10;
+/** Numero, 0 se vuoto o non valido. */
+function num_(v) {
+  return numOrNull_(v) || 0;
 }
 
 /** "sì" nel foglio ↔ true nell'app. */
 function si_(v) {
   if (v === true) return true;
   return ['sì', 'si', 'x', 'true', '1', 'yes'].indexOf(String(v || '').trim().toLowerCase()) >= 0;
-}
-
-/** Massimale stimato (Epley), come la colonna O del Log. */
-function e1rm_(carico, rip) {
-  return rip > 0 && carico > 0 ? round1_(carico * (1 + rip / 30)) : 0;
 }
 
 /** Chiave per confrontare i nomi: maiuscole, spazi agli estremi e accenti non contano. */
@@ -333,6 +322,16 @@ function ensureRows_(sheet, lastNeeded) {
   }
 }
 
+/**
+ * Le righe di dati di una scheda (dalla 2 all'ultima con un valore in A): { sheet, rows }.
+ * cols = numero di colonne, o funzione che lo calcola dalla scheda. La scheda può mancare (rows vuote).
+ */
+function righe_(s, cols) {
+  const last = s ? lastRow_(s) : 1;
+  if (last < 2) return { sheet: s, rows: [] };
+  return { sheet: s, rows: s.getRange(2, 1, last - 1, typeof cols === 'function' ? cols(s) : cols).getValues() };
+}
+
 /** Raggruppa indici ordinati in blocchi contigui: [{ start, len }]. */
 function blocchi_(idx) {
   const out = [];
@@ -393,12 +392,7 @@ function esercizioDaRiga_(r, imp) {
   };
 }
 
-function eserciziRows_() {
-  const s = sheet_(SH.ESERCIZI);
-  const last = lastRow_(s);
-  const rows = last > 1 ? s.getRange(2, 1, last - 1, ES_COLS).getValues() : [];
-  return { sheet: s, rows: rows };
-}
+function eserciziRows_() { return righe_(sheet_(SH.ESERCIZI), ES_COLS); }
 
 function esercizi_(imp) {
   const e = eserciziRows_();
@@ -431,32 +425,20 @@ function rigaProgramma_(r) {
 }
 
 function programmaRows_() {
-  const s = sheet_(SH.PROGRAMMA);
-  const last = lastRow_(s);
-  const rows = last > 1 ? s.getRange(2, 1, last - 1, progCols_(s)).getValues() : [];
-  return { sheet: s, rows: rows.filter(r => String(r[0]).trim() && String(r[3]).trim()) };
+  const p = righe_(sheet_(SH.PROGRAMMA), progCols_);
+  p.rows = p.rows.filter(r => String(r[0]).trim() && String(r[3]).trim());
+  return p;
 }
 
 function programma_() {
   return programmaRows_().rows.map(rigaProgramma_);
 }
 
-function logRows_() {
-  const s = sheet_(SH.LOG);
-  const last = lastRow_(s);
-  return { sheet: s, rows: last > 1 ? s.getRange(2, 1, last - 1, logCols_(s)).getValues() : [] };
-}
-
+function logRows_() { return righe_(sheet_(SH.LOG), logCols_); }
 /** Archivio: può non esistere ancora (si crea con la condensazione). */
-function archivioRows_() { return righeOpzionali_(SH.ARCHIVIO); }
+function archivioRows_() { return righe_(ss_().getSheetByName(SH.ARCHIVIO), logCols_); }
 /** Valori di partenza: solo per precompilare, mai nello storico. */
-function partenzaRows_() { return righeOpzionali_(SH.PARTENZA); }
-function righeOpzionali_(nome) {
-  const s = ss_().getSheetByName(nome);
-  const last = s ? lastRow_(s) : 1;
-  if (last < 2) return { sheet: s, rows: [] };
-  return { sheet: s, rows: s.getRange(2, 1, last - 1, logCols_(s)).getValues() };
-}
+function partenzaRows_() { return righe_(ss_().getSheetByName(SH.PARTENZA), logCols_); }
 
 function rowToSet_(r) {
   return {
@@ -496,11 +478,7 @@ function rowToSession_(r) {
   };
 }
 
-function sessioniRows_() {
-  const s = sheet_(SH.SESSIONI);
-  const last = lastRow_(s);
-  return { sheet: s, rows: last > 1 ? s.getRange(2, 1, last - 1, SES_COLS).getValues() : [] };
-}
+function sessioniRows_() { return righe_(sheet_(SH.SESSIONI), SES_COLS); }
 
 /**
  * Cerca una riga per ID in una colonna senza leggere tutta la scheda.
@@ -834,9 +812,9 @@ function sessions_(limit, offset) {
 }
 
 /**
- * Storico di un esercizio: le sessioni in cui l'hai fatto (dalla più recente),
- * con carico massimo, miglior e1RM e volume, più i record di sempre.
- * mono (true/false) tiene solo le serie a un braccio/gamba o solo quelle a due: i carichi non si confrontano.
+ * Storico di un esercizio: le sessioni in cui l'hai fatto (dalla più recente), ognuna con le sue serie.
+ * Record, 1RM stimato e grafico li calcola l'app, che separa bilaterale e monolaterale e tiene conto
+ * delle modifiche ancora in coda. mono (true/false) tiene solo le serie a un braccio/gamba o solo quelle a due.
  */
 function history_(esercizio, limit, mono) {
   const k = key_(esercizio);
@@ -853,37 +831,14 @@ function history_(esercizio, limit, mono) {
     if (!gruppi[g]) { gruppi[g] = { sessione: s.sessione, data: s.data, giorno: s.giorno, serie: [] }; ordine.push(g); }
     gruppi[g].serie.push(s);
   });
-  let recE1rm = null;
-  let recCarico = null;
-  const sessioni = ordine.map(g => {
-    const x = gruppi[g];
-    x.serie.sort((a, b) => a.n - b.n);
-    let maxCarico = 0;
-    let best = 0;
-    let volume = 0;
-    x.serie.forEach(s => {
-      if (s.tipo === 'riscaldamento') return;
-      const e = e1rm_(s.carico, s.rip);
-      volume += s.carico * s.rip;
-      if (s.carico > maxCarico) maxCarico = s.carico;
-      if (e > best) best = e;
-      if (!recE1rm || e > recE1rm.e1rm) recE1rm = { e1rm: e, carico: s.carico, rip: s.rip, data: s.data };
-      if (!recCarico || s.carico > recCarico.carico || (s.carico === recCarico.carico && s.rip > recCarico.rip)) {
-        recCarico = { carico: s.carico, rip: s.rip, data: s.data };
-      }
-    });
-    x.maxCarico = maxCarico;
-    x.e1rm = best;
-    x.volume = Math.round(volume);
-    return x;
-  });
+  const sessioni = ordine.map(g => gruppi[g]);
+  sessioni.forEach(x => x.serie.sort((a, b) => a.n - b.n));
   sessioni.sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
   return {
     esercizio: rows.length ? String(rows[rows.length - 1][L.ES]) : String(esercizio),
     mono: filtroMono,
     totaleSessioni: sessioni.length,
     sessioni: sessioni.slice(0, limit),
-    record: { e1rm: recE1rm, carico: recCarico },
   };
 }
 
@@ -959,22 +914,6 @@ function deleteExercise_(nome) {
   if (es.sheet.getMaxRows() - 1 <= 1) es.sheet.insertRowsAfter(es.sheet.getMaxRows(), 1); // non si può togliere l'ultima riga libera
   es.sheet.deleteRow(cur.row);
   return true;
-}
-
-/** Passo dei pulsanti − / + per un esercizio (vuoto = predefinito dell'attrezzo). */
-function setPasso_(nome, passo) {
-  const imp = impostazioni_();
-  const es = esercizi_(imp);
-  const cur = es.byKey[key_(nome)];
-  if (!cur) throw new Error('Esercizio non trovato: ' + nome);
-  let p = numOrNull_(passo);
-  if (p !== null && p <= 0) p = null;
-  es.sheet.getRange(cur.row, 5).setValue(p === null ? '' : p);
-  cur.passoProprio = p;
-  const def = cur.attrezzo ? imp.passoAttrezzo[key_(cur.attrezzo)] : null;
-  cur.passo = p || def || null;
-  delete cur.row;
-  return cur;
 }
 
 /* ------------------------------------------------------------------ */

@@ -24,10 +24,12 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-11-30.12';
+const APP_VERSION = '2026-12-01.1';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
+const API_TIMEOUT = 45 * 1000; // oltre, la chiamata si considera persa e l'operazione resta in coda
+const STALE_AFTER = 4 * 60 * 60 * 1000; // un allenamento senza serie da 4 ore, di un altro giorno, si chiude da solo
 
 const state = {
   cfg: store.get('cfg', { url: '', token: '' }),
@@ -43,7 +45,8 @@ const state = {
   histTab: store.get('histTab', 'sess'), // Storico: 'sess' allenamenti, 'ex' esercizi
   recentTotal: 0,
   recentAt: 0,
-  bootStale: false, // una modifica dallo storico cambia le "ultime volte": le rileggo a coda vuota
+  bootStale: false, // da rileggere dal foglio appena la coda è vuota (modifiche dallo storico, ricarica rimandata)
+  opSeq: 0,         // cresce a ogni modifica messa in coda: una lettura partita prima non deve sovrascriverla
   dbCat: '',
   inflight: null,
   syncing: false,
@@ -78,7 +81,14 @@ function relDay(s) {
   if (days === 0) return 'oggi';
   if (days === 1) return 'ieri';
   if (days > 1 && days < 7) return `${days} g fa`;
-  return parseDate(s).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
+  return shortDay(s);
+}
+/** 27 nov. */
+function shortDay(s) { return parseDate(s).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' }); }
+/** Filtro di ricerca: tutte le parole cercate devono comparire nel testo (maiuscole e accenti non contano). */
+function cerca(q) {
+  const words = norm(q).split(' ').filter(Boolean);
+  return text => words.every(w => norm(text).includes(w));
 }
 function prettyDate(s) {
   const r = relDay(s);
@@ -157,18 +167,33 @@ function configured() { return Boolean(state.cfg.url && state.cfg.token); }
 
 /** Chiamata allo script. Sempre in POST, anche per le letture: così il token non finisce mai in un URL. */
 async function api(action, body = {}) {
-  const res = await fetch(state.cfg.url, {
-    method: 'POST',
-    redirect: 'follow',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // niente preflight CORS
-    body: JSON.stringify({ ...body, action, token: state.cfg.token }),
-  });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  let data;
-  // pagina non JSON (quota, login Google, URL sbagliato): errore passeggero, la coda non si svuota
-  try { data = await res.json(); } catch { throw new Error('Risposta non valida dallo script (URL corretto?)'); }
-  if (!data.ok) throw new ServerError(data.error || 'Errore sconosciuto', Boolean(data.retry));
-  return data;
+  // con la rete della palestra una richiesta può restare appesa per minuti: oltre API_TIMEOUT la considero persa
+  // (errore passeggero: l'operazione resta in coda; le scritture sono idempotenti, ripeterle non crea doppioni)
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT);
+  try {
+    const res = await fetch(state.cfg.url, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // niente preflight CORS
+      body: JSON.stringify({ ...body, action, token: state.cfg.token }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    let data;
+    // pagina non JSON (quota, login Google, URL sbagliato): errore passeggero, la coda non si svuota
+    try { data = await res.json(); } catch (err) {
+      if (ctrl.signal.aborted) throw err;
+      throw new Error('Risposta non valida dallo script (URL corretto?)');
+    }
+    if (!data.ok) throw new ServerError(data.error || 'Errore sconosciuto', Boolean(data.retry));
+    return data;
+  } catch (err) {
+    if (ctrl.signal.aborted) throw new Error('Lo script non risponde (rete lenta?)');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Errore restituito dallo script. retry = errore passeggero: l'operazione resta in coda. */
@@ -179,9 +204,20 @@ class ServerError extends Error {
 /** Ricarica programma, esercizi e ultime serie dal foglio. */
 async function loadBoot(showToast = false) {
   if (!configured() || state.loading) return;
+  // il foglio non ha ancora le modifiche in coda: rileggerlo ora le farebbe sparire dal telefono.
+  // Lo rileggo appena la coda si svuota (vedi flush).
+  if (state.boot && state.outbox.length) {
+    state.bootStale = true;
+    if (showToast) toast('Prima invio le modifiche in coda, poi aggiorno dal foglio');
+    flush();
+    return;
+  }
   state.loading = true;
+  const seq = state.opSeq;
   try {
     const data = await api('bootstrap');
+    // una modifica fatta mentre leggevo non è nella risposta: la scarto e rileggo dopo averla inviata
+    if (state.boot && state.opSeq !== seq) { state.bootStale = true; return; }
     state.boot = data;
     state.bootAt = Date.now();
     state.bootError = '';
@@ -194,6 +230,7 @@ async function loadBoot(showToast = false) {
     if (showToast || !state.boot) toast('Non riesco a leggere il foglio: ' + err.message);
   } finally {
     state.loading = false;
+    if (state.bootStale) flush(); // la rilettura rimandata parte da lì, a coda vuota
     render();
   }
 }
@@ -207,6 +244,7 @@ function saveOutbox() { store.set('outbox', state.outbox); updateSyncDot(); }
 function free(o) { return !(state.inflight && state.inflight.includes(o)); }
 
 function queue(op) {
+  state.opSeq++;
   if (op.type === 'delete') {
     // gli aggiornamenti in coda di una serie che sparisce non servono più
     state.outbox = state.outbox.filter(o => !free(o) || !(o.type === 'update' && o.id === op.id));
@@ -242,7 +280,11 @@ function queue(op) {
 }
 
 async function flush() {
-  if (state.syncing || !configured() || !state.outbox.length || !navigator.onLine) { updateSyncDot(); return; }
+  if (state.syncing || !configured() || !state.outbox.length || !navigator.onLine) {
+    updateSyncDot();
+    rileggiSeServe();
+    return;
+  }
   state.syncing = true;
   updateSyncDot();
   const done = ops => { state.outbox = state.outbox.filter(o => !ops.includes(o)); saveOutbox(); };
@@ -274,6 +316,8 @@ async function flush() {
         if (err instanceof ServerError && !err.retry) {
           // il foglio ha rifiutato l'operazione: la scarto per non bloccare la coda
           done(batch);
+          // un esercizio nuovo arrivato al foglio al tentativo precedente (risposta persa): è già a posto
+          if (op.type === 'exercise' && op.esercizio.nuovo && /esiste già/i.test(err.message)) continue;
           if (/sconosciuta/i.test(err.message)) toast('Per salvare questa modifica serve la nuova versione dello script (Gestisci deployment, Nuova versione)');
           else if (!(op.type === 'update' && /non trovata/i.test(err.message))) toast('Non salvato nel foglio: ' + err.message);
         } else {
@@ -287,9 +331,16 @@ async function flush() {
     state.inflight = null;
     state.syncing = false;
     updateSyncDot();
-    if (state.bootStale && !state.outbox.length) { state.bootStale = false; loadBoot(); }
-    else if (!editing()) render();
+    if (!rileggiSeServe() && !editing()) render();
   }
+}
+
+/** Rilettura dal foglio rimandata: parte quando la coda è vuota e nessun invio è in corso. */
+function rileggiSeServe() {
+  if (!state.bootStale || state.outbox.length || state.syncing || state.loading || !navigator.onLine) return false;
+  state.bootStale = false;
+  loadBoot();
+  return true;
 }
 
 function updateSyncDot() {
@@ -330,7 +381,7 @@ function snapshotLast(list) {
 function startSession(giorno) {
   const programma = activeProgram();
   state.cur = {
-    id: uid(), data: todayStr(), programma, giorno, inizio: '',
+    id: uid(), data: todayStr(), programma, giorno, inizio: '', lastAt: Date.now(),
     swaps: {}, extra: [], extraRows: {}, drafts: {}, ultime: {},
   };
   state.cur.ultime = snapshotLast(planOf(programma, giorno).map(p => ({ nome: p.esercizio, mono: p.mono })));
@@ -343,7 +394,8 @@ function endSession(quiet = false) {
   if (!cur) return;
   const n = curSets().length;
   if (n) {
-    queue({ type: 'session', session: { id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine: quiet ? '' : nowTime() } });
+    const fine = quiet ? '' : nowTime(); // chiuso da solo il giorno dopo: l'ora di fine non la conosco
+    queue({ type: 'session', session: { id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine } });
     // aggiorno subito l'ultima volta del giorno e degli esercizi, senza aspettare il foglio
     const b = boot();
     b.giorniUltimi[cur.programma] = b.giorniUltimi[cur.programma] || {};
@@ -354,9 +406,8 @@ function endSession(quiet = false) {
       b.ultime[k] = { esercizio: serie[0].esercizio, mono: Boolean(serie[0].mono), data: cur.data, sessione: cur.id, giorno: cur.giorno, serie: serie.sort((a, c) => a.n - c.n) };
     });
     if (state.recent) {
-      const vol = curSets().filter(s => s.tipo !== 'riscaldamento').reduce((t, s) => t + s.carico * s.rip, 0);
-      state.recent = [{ id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine: nowTime(),
-        serie: curSets().filter(s => s.tipo !== 'riscaldamento').length, esercizi: [...new Set(curSets().map(s => s.esercizio))], volume: Math.round(vol) },
+      state.recent = [{ id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine,
+        ...sessionSummary(curSets()), esercizi: [...new Set(curSets().map(s => s.esercizio))] },
       ...state.recent.filter(s => s.id !== cur.id)].slice(0, 30);
       store.set('recent', state.recent);
     }
@@ -454,6 +505,7 @@ function logSet(s, row) {
   };
   state.sets.push(set);
   if (!cur.inizio) cur.inizio = ora;
+  cur.lastAt = Date.now();
   delete cur.drafts[s.slot + '|' + row.n];
   saveCur();
   queue({ type: 'add', set: { ...set } });
@@ -558,7 +610,7 @@ function openTimer() {
       <button class="btn ghost" data-d="-15">− 15 s</button>
       <button class="btn ghost" data-d="15">+ 15 s</button>
     </div>
-    <div style="height:10px"></div>
+    <div class="sp"></div>
     <button class="btn danger" id="tStop">Ferma il recupero</button>`, body => {
     $$('[data-d]', body).forEach(b => {
       b.onclick = () => {
@@ -624,7 +676,7 @@ function renderWorkout() {
     return;
   }
   const done = curSets();
-  html += `<div class="sess-bar"><span>${done.length ? `Iniziato alle ${esc(cur.inizio)} · ${done.length} ${done.length === 1 ? 'serie' : 'serie'}` : 'Allenamento pronto: registra la prima serie con ✓'}</span></div>`;
+  html += `<div class="sess-bar"><span>${done.length ? `Iniziato alle ${esc(cur.inizio)} · ${done.length} serie` : 'Allenamento pronto: registra la prima serie con ✓'}</span></div>`;
   html += slots().map(s => exCard(s)).join('');
   html += `<div class="end-btns">
     <button class="btn ghost" id="addEx">+ Esercizio per oggi</button>
@@ -640,7 +692,7 @@ function exCard(s) {
   const last = lastOf(s);
   const rows = rowsOf(s);
   const p = s.plan;
-  const range = p.ripMin && p.ripMax ? (p.ripMin === p.ripMax ? p.ripMin : `${p.ripMin}-${p.ripMax}`) : (p.ripMax || p.ripMin || '');
+  const range = rangeTxt(p);
   const meta = [
     `${p.serie || 3}${p.drop ? ' + drop' : ''}${range ? ' × ' + range : ''}`,
     `rec ${fmtSec(Number(p.recupero) || recuperoDef())}`,
@@ -690,11 +742,11 @@ function chooseDay(g) {
   const cur = state.cur;
   if (cur && cur.giorno === g) return;
   if (cur && curSets().length) {
-    openSheet(`<h2>Allenamento in corso</h2>
-      <p class="confirm-text">Hai già registrato ${curSets().length} serie di <b>${esc(cur.giorno)}</b>. Vuoi terminarlo e iniziare <b>${esc(g)}</b>?</p>
-      <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn" id="cYes">Termina e cambia</button></div>`, body => {
-      $('#cNo', body).onclick = () => closeSheet();
-      $('#cYes', body).onclick = () => { closeSheet(); endSession(); startSession(g); render(); };
+    confirmSheet({
+      title: 'Allenamento in corso',
+      text: `Hai già registrato ${curSets().length} serie di <b>${esc(cur.giorno)}</b>. Vuoi terminarlo e iniziare <b>${esc(g)}</b>?`,
+      ok: 'Termina e cambia',
+      onOk: () => { closeSheet(); endSession(); startSession(g); render(); },
     });
     return;
   }
@@ -750,11 +802,11 @@ function bindWorkout() {
   $('#addEx').onclick = () => openExercisePicker(null);
   $('#endSess').onclick = () => {
     if (!curSets().length) { endSession(); return; }
-    openSheet(`<h2>Termina allenamento</h2>
-      <p class="confirm-text">${curSets().length} serie registrate di <b>${esc(state.cur.giorno)}</b>. Salvo l'ora di fine e torno alla scelta del giorno.</p>
-      <div class="row-btns"><button class="btn ghost" id="cNo">Continua</button><button class="btn" id="cYes">Termina</button></div>`, body => {
-      $('#cNo', body).onclick = () => closeSheet();
-      $('#cYes', body).onclick = () => { closeSheet(); endSession(); };
+    confirmSheet({
+      title: 'Termina allenamento',
+      text: `${curSets().length} serie registrate di <b>${esc(state.cur.giorno)}</b>. Salvo l'ora di fine e torno alla scelta del giorno.`,
+      cancel: 'Continua', ok: 'Termina',
+      onOk: () => { closeSheet(); endSession(); },
     });
   };
 }
@@ -854,22 +906,31 @@ function setupSheetDrag() {
   grip.addEventListener('pointercancel', end);
 }
 
+/** Pannello di conferma. title e text sono già HTML (con esc dove serve). */
+function confirmSheet({ title, text, ok, danger = false, cancel = 'Annulla', onOk, onCancel = () => closeSheet() }) {
+  openSheet(`<h2>${title}</h2>
+    <p class="confirm-text">${text}</p>
+    <div class="row-btns"><button class="btn ghost" id="cNo">${esc(cancel)}</button><button class="btn${danger ? ' danger' : ''}" id="cYes">${esc(ok)}</button></div>`, body => {
+    $('#cNo', body).onclick = onCancel;
+    $('#cYes', body).onclick = onOk;
+  });
+}
+
 /** Dettagli di una serie: tipo, cedimento, note; elimina o registra. */
 function openSetSheet(s, row) {
   const st = row.set;
-  const tipi = [['normale', 'Normale'], ['drop', 'Drop set'], ['riscaldamento', 'Riscaldamento']];
   const planned = (s.plan.serie || 3) + (s.plan.drop ? 1 : 0);
   const canRemoveRow = !row.done && row.n > planned && row.n === rowsOf(s).length;
   openSheet(`
     <h2>${esc(s.nome)} · serie ${row.n}</h2>
     <p class="sheet-sub">${fmtN(st.carico)} kg × ${Math.round(st.rip)}${row.done ? ` · registrata alle ${esc(row.done.ora)}` : ' · da fare'}</p>
-    <div class="seg" id="ssTipo">${tipi.map(([v, l]) => `<button data-v="${v}" class="${st.tipo === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="seg" id="ssTipo">${TIPI.map(([v, l]) => `<button data-v="${v}" class="${st.tipo === v ? 'on' : ''}">${l}</button>`).join('')}</div>
     <div class="opt-row"><button class="toggle${st.cedimento ? ' on' : ''}" id="ssCed">Cedimento</button></div>
     <label class="field">Note
       <input id="ssNote" type="text" autocomplete="off" value="${esc(st.note || '')}" placeholder="es. lato sinistro, presa larga">
     </label>
     ${row.done ? '<button class="btn danger" id="ssDel">Elimina la serie</button>'
-    : `<button class="btn" id="ssLog">Registra la serie</button>${canRemoveRow ? '<div style="height:10px"></div><button class="btn ghost" id="ssRow">Togli questa riga</button>' : ''}`}
+    : `<button class="btn" id="ssLog">Registra la serie</button>${canRemoveRow ? '<div class="sp"></div><button class="btn ghost" id="ssRow">Togli questa riga</button>' : ''}`}
   `, body => {
     $$('#ssTipo button', body).forEach(b => {
       b.onclick = () => {
@@ -909,7 +970,7 @@ function openExercisePicker(s) {
   openPicker({
     title: s ? `Cambia ${s.nome}` : 'Aggiungi un esercizio',
     sub: "Vale solo per l'allenamento di oggi: il programma non cambia.",
-    top: (restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div style="height:10px"></div>` : ''),
+    top: (restore ? `<button class="btn ghost" id="exRestore">Torna a ${esc(s.orig)}</button><div class="sp"></div>` : ''),
     onPick: nome => { pickExercise(s, nome); closeSheet(); },
     onMount: body => {
       const r = $('#exRestore', body);
@@ -929,9 +990,9 @@ function openPicker({ title, sub = '', top = '', onPick, onMount }) {
   `, body => {
     const q = $('#exQ', body);
     const draw = () => {
-      const words = norm(q.value).split(' ').filter(Boolean);
+      const ok = cerca(q.value);
       const list = boot().esercizi
-        .filter(e => words.every(w => norm(e.nome + ' ' + e.gruppoMuscolare + ' ' + e.attrezzo).includes(w)))
+        .filter(e => ok(e.nome + ' ' + e.gruppoMuscolare + ' ' + e.attrezzo))
         .sort((a, b) => a.nome.localeCompare(b.nome, 'it'));
       const exact = list.some(e => norm(e.nome) === norm(q.value));
       $('#exList', body).innerHTML = list.map(e => `<button class="pick" data-n="${esc(e.nome)}">
@@ -944,7 +1005,7 @@ function openPicker({ title, sub = '', top = '', onPick, onMount }) {
           let nome = b.dataset.n;
           if (b.dataset.new) {
             nome = q.value.trim().replace(/\s+/g, ' ');
-            if (/^[=+@]/.test(nome)) { toast('Il nome non può cominciare con ' + nome[0]); return; }
+            if (!validName(nome)) return;
             addExerciseLocal({ nome });
           }
           onPick(nome);
@@ -1080,10 +1141,10 @@ function renderDbExList() {
   $('#dbCats').innerHTML = [['', 'Tutti'], ...cats.map(c => [c, c]), ...(senza ? [['?', 'Senza gruppo']] : [])]
     .map(([v, l]) => `<button class="chip${state.dbCat === v ? ' on' : ''}" data-c="${esc(v)}">${esc(l)}</button>`).join('');
   $$('#dbCats .chip').forEach(c => { c.onclick = () => { state.dbCat = c.dataset.c; renderDbExList(); }; });
-  const words = norm($('#dbQ').value).split(' ').filter(Boolean);
+  const ok = cerca($('#dbQ').value);
   const list = b.esercizi
     .filter(e => !state.dbCat || (state.dbCat === '?' ? !e.gruppoMuscolare : e.gruppoMuscolare === state.dbCat))
-    .filter(e => words.every(w => norm(e.nome + ' ' + e.gruppoMuscolare + ' ' + e.attrezzo).includes(w)))
+    .filter(e => ok(e.nome + ' ' + e.gruppoMuscolare + ' ' + e.attrezzo))
     .sort((x, y) => x.nome.localeCompare(y.nome, 'it'));
   $('#dbCount').textContent = `${list.length} ${list.length === 1 ? 'esercizio' : 'esercizi'}`;
   $('#dbList').innerHTML = list.map(e => {
@@ -1137,7 +1198,7 @@ function openExerciseEdit(ex, pre = {}) {
       <input id="eeNote" type="text" autocomplete="off" value="${esc(e.note || '')}">
     </label>
     <button class="btn" id="eeSave">${ex ? 'Salva' : 'Crea esercizio'}</button>
-    ${ex ? '<div style="height:10px"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
+    ${ex ? '<div class="sp"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
   `, body => {
     const mbBtn = $('#eeMonoBi', body);
     let variante = ex ? monoDef(ex.nome) : false;
@@ -1177,11 +1238,12 @@ function openExerciseEdit(ex, pre = {}) {
     const del = $('#eeDel', body);
     if (del) del.onclick = () => {
       if (usi.length) { toast(`È ancora in ${usi[0].programma} · ${usi[0].giorno}: toglilo prima dal programma`); return; }
-      openSheet(`<h2>Eliminare ${esc(ex.nome)}?</h2>
-        <p class="confirm-text">Sparisce dalla scheda Esercizi. Le serie già registrate restano nel Log e nello storico.</p>
-        <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn danger" id="cYes">Elimina</button></div>`, b2 => {
-        $('#cNo', b2).onclick = () => openExerciseEdit(ex);
-        $('#cYes', b2).onclick = () => {
+      confirmSheet({
+        title: `Eliminare ${esc(ex.nome)}?`,
+        text: 'Sparisce dalla scheda Esercizi. Le serie già registrate restano nel Log e nello storico.',
+        ok: 'Elimina', danger: true,
+        onCancel: () => openExerciseEdit(ex),
+        onOk: () => {
           boot().esercizi = boot().esercizi.filter(x => x !== ex);
           saveBoot();
           queue({ type: 'deleteExercise', nome: ex.nome });
@@ -1189,7 +1251,7 @@ function openExerciseEdit(ex, pre = {}) {
           closeSheet();
           toast('Esercizio eliminato');
           render();
-        };
+        },
       });
     };
   });
@@ -1306,7 +1368,7 @@ function openRowEditor(programma, giorno, i) {
       <select id="reMove"><option value="">— resta in ${esc(giorno)} —</option>${altri.map(g => `<option>${esc(g)}</option>`).join('')}</select>
     </label>
     <button class="btn" id="reDone">Fatto</button>
-    <div style="height:10px"></div>
+    <div class="sp"></div>
     <button class="btn danger" id="reDel">Togli da ${esc(giorno)}</button>
   `, body => {
     let serie = it.serie;
@@ -1377,8 +1439,8 @@ function openProgramEdit(codice) {
       <input id="peDesc" type="text" autocomplete="off" value="${esc(p.descrizione || '')}" placeholder="es. Gennaio-febbraio">
     </label>
     <button class="btn" id="peSave">Salva</button>
-    <div style="height:10px"></div>
-    ${attivo ? '<p class="muted small">È il programma attivo.</p>' : `<button class="btn ghost" id="peAct">Rendi attivo</button><div style="height:10px"></div>
+    <div class="sp"></div>
+    ${attivo ? '<p class="muted small">È il programma attivo.</p>' : `<button class="btn ghost" id="peAct">Rendi attivo</button><div class="sp"></div>
     <button class="btn danger" id="peDel">Elimina programma</button>`}
   `, body => {
     $('#peSave', body).onclick = () => {
@@ -1395,11 +1457,12 @@ function openProgramEdit(codice) {
     const act = $('#peAct', body);
     if (act) act.onclick = () => { setActiveProgram(codice); closeSheet(); };
     const del = $('#peDel', body);
-    if (del) del.onclick = () => openSheet(`<h2>Eliminare il programma ${esc(codice)}?</h2>
-      <p class="confirm-text">Spariscono i suoi ${boot().programma.filter(x => x.programma === codice).length} esercizi dalla scheda Programma. Le serie e gli allenamenti già registrati restano.</p>
-      <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn danger" id="cYes">Elimina</button></div>`, b2 => {
-      $('#cNo', b2).onclick = () => openProgramEdit(codice);
-      $('#cYes', b2).onclick = () => {
+    if (del) del.onclick = () => confirmSheet({
+      title: `Eliminare il programma ${esc(codice)}?`,
+      text: `Spariscono i suoi ${boot().programma.filter(x => x.programma === codice).length} esercizi dalla scheda Programma. Le serie e gli allenamenti già registrati restano.`,
+      ok: 'Elimina', danger: true,
+      onCancel: () => openProgramEdit(codice),
+      onOk: () => {
         const b = boot();
         b.programmi = b.programmi.filter(x => x.codice !== codice);
         b.programma = b.programma.filter(x => x.programma !== codice);
@@ -1410,7 +1473,7 @@ function openProgramEdit(codice) {
         closeSheet();
         toast(`Programma ${codice} eliminato`);
         render();
-      };
+      },
     });
   });
 }
@@ -1545,7 +1608,8 @@ function applyPending(serie) {
   });
   return out;
 }
-function tipoLabel(t) { return t === 'drop' ? 'Drop set' : t === 'riscaldamento' ? 'Riscaldamento' : 'Normale'; }
+const TIPI = [['normale', 'Normale'], ['drop', 'Drop set'], ['riscaldamento', 'Riscaldamento']];
+function tipoLabel(t) { return (TIPI.find(x => x[0] === t) || TIPI[0])[1]; }
 
 function renderHistory() {
   $$('#histSeg button').forEach(b => b.classList.toggle('on', b.dataset.t === state.histTab));
@@ -1596,9 +1660,9 @@ function renderHistExercises() {
   drawHistExercises();
 }
 function drawHistExercises() {
-  const words = norm($('#hxQ').value).split(' ').filter(Boolean);
+  const ok = cerca($('#hxQ').value);
   const list = boot().esercizi.filter(e => e.ultimaData)
-    .filter(e => words.every(w => norm(e.nome + ' ' + e.gruppoMuscolare).includes(w)))
+    .filter(e => ok(e.nome + ' ' + e.gruppoMuscolare))
     .sort((a, b) => (a.ultimaData < b.ultimaData ? 1 : a.ultimaData > b.ultimaData ? -1 : a.nome.localeCompare(b.nome, 'it')));
   $('#hxList').innerHTML = list.map(e => `<button class="li db-item" data-n="${esc(e.nome)}">
       <span class="nm"><div>${esc(e.nome)}</div><div class="meta">${esc(e.gruppoMuscolare || '')}</div></span>
@@ -1663,17 +1727,18 @@ function drawSessionDetail(id) {
       return `<button class="set-li" data-id="${esc(s.id)}"${live ? ' disabled' : ''}><span class="n${s.cedimento ? ' ced' : ''}">${label}</span>
         <span class="v">${fmtN(s.carico)} kg × ${s.rip}</span><span class="t">${esc(tags)}</span>${live ? '' : '<span class="chev">›</span>'}</button>`;
     }).join('')}</div>`).join('') || '<p class="muted">Nessuna serie.</p>';
-  if (!live) html += '<div style="height:16px"></div><button class="btn danger" id="sdDel">Elimina allenamento</button>';
+  if (!live) html += '<div class="sp lg"></div><button class="btn danger" id="sdDel">Elimina allenamento</button>';
   box.innerHTML = html;
   $$('[data-hist]', box).forEach(b => { b.onclick = () => openExerciseHistory(b.dataset.hist, b.dataset.mono === '1'); });
   if (live) return;
   $$('.set-li', box).forEach(b => { b.onclick = () => openSetEdit(id, serie.find(s => s.id === b.dataset.id)); });
   $('#sdDel', box).onclick = () => {
-    openSheet(`<h2>Eliminare l'allenamento?</h2>
-      <p class="confirm-text">${esc(ses.giorno || 'Allenamento')} di ${esc(prettyDate(ses.data).toLowerCase())}: spariscono la sessione e tutte le sue ${serie.length} serie, anche dal foglio. Non si può annullare.</p>
-      <div class="row-btns"><button class="btn ghost" id="cNo">Annulla</button><button class="btn danger" id="cYes">Elimina</button></div>`, b2 => {
-      $('#cNo', b2).onclick = () => showSessionDetail(id);
-      $('#cYes', b2).onclick = () => {
+    confirmSheet({
+      title: 'Eliminare l\'allenamento?',
+      text: `${esc(ses.giorno || 'Allenamento')} di ${esc(prettyDate(ses.data).toLowerCase())}: spariscono la sessione e tutte le sue ${serie.length} serie, anche dal foglio. Non si può annullare.`,
+      ok: 'Elimina', danger: true,
+      onCancel: () => showSessionDetail(id),
+      onOk: () => {
         queue({ type: 'deleteSession', id });
         delete sessCache[id];
         state.recent = (state.recent || []).filter(s => s.id !== id);
@@ -1683,7 +1748,7 @@ function drawSessionDetail(id) {
         closeSheet();
         toast('Allenamento eliminato');
         render();
-      };
+      },
     });
   };
 }
@@ -1709,12 +1774,12 @@ function openSetEdit(sessId, set) {
       <label class="field">Ripetizioni<input id="seRip" type="text" inputmode="numeric" autocomplete="off" value="${set.rip}"></label>
     </div>
     <div class="field">Tipo
-      <div class="seg" id="seTipo">${['normale', 'drop', 'riscaldamento'].map(t => `<button type="button" data-t="${t}" class="${set.tipo === t ? 'on' : ''}">${tipoLabel(t)}</button>`).join('')}</div>
+      <div class="seg" id="seTipo">${TIPI.map(([t, l]) => `<button type="button" data-t="${t}" class="${set.tipo === t ? 'on' : ''}">${l}</button>`).join('')}</div>
     </div>
     <div class="opt-row"><button class="toggle${set.cedimento ? ' on' : ''}" id="seCed">Cedimento</button></div>
     <label class="field">Note<input id="seNote" type="text" autocomplete="off" value="${esc(set.note || '')}"></label>
     <button class="btn" id="seSave">Salva</button>
-    <div style="height:10px"></div>
+    <div class="sp"></div>
     <div class="row-btns"><button class="btn ghost" id="seBack">Indietro</button><button class="btn danger" id="seDel">Elimina serie</button></div>`, body => {
     ['#seCar', '#seRip'].forEach(s => selectOnFocus($(s, body)));
     let tipo = set.tipo;
@@ -1795,8 +1860,7 @@ function drawExStats(nome, mb, variante, setVariante) {
   if (Array.isArray(data)) {
     variantSessions(data, mono).forEach(r => { if (r.top && (!rec || r.top.e1rm > rec.e1rm)) rec = { ...r.top, data: r.data }; });
   }
-  const giorno = d => parseDate(d).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
-  const recTxt = rec ? `<b>${fmtN(rec.e1rm)} kg</b><span>1RM stimato · ${fmtN(rec.carico)} × ${rec.rip} · ${esc(giorno(rec.data))}</span>`
+  const recTxt = rec ? `<b>${fmtN(rec.e1rm)} kg</b><span>1RM stimato · ${fmtN(rec.carico)} × ${rec.rip} · ${esc(shortDay(rec.data))}</span>`
     : `<b>–</b><span>${Array.isArray(data) ? 'nessuna serie registrata' : data && data.error ? 'non riesco a leggerlo' : configured() && navigator.onLine ? 'lo leggo dal foglio…' : 'serve la rete'}</span>`;
   const lastTxt = u ? `<b>${esc(setsTxt(u.serie))}</b><span>${u.partenza ? 'valori di partenza' : esc(relDay(u.data))}</span>` : '<b>–</b><span>mai fatto</span>';
   box.innerHTML = `${mb ? monoSeg('eeVar', mono) : ''}
@@ -1857,10 +1921,9 @@ function drawExerciseHistory(nome, variante, setVariante) {
       if (!recC || s.carico > recC.carico || (s.carico === recC.carico && s.rip > recC.rip)) recC = { carico: s.carico, rip: s.rip, data: r.data };
     });
   });
-  const giorno = d => parseDate(d).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
   html += `<div class="stats">
-      <div class="stat"><small>Record 1RM stimato</small><b>${recE ? fmtN(recE.e1rm) + ' kg' : '–'}</b><span>${recE ? `${fmtN(recE.carico)} × ${recE.rip} · ${esc(giorno(recE.data))}` : ''}</span></div>
-      <div class="stat"><small>Carico massimo</small><b>${recC ? fmtN(recC.carico) + ' kg' : '–'}</b><span>${recC ? `× ${recC.rip} · ${esc(giorno(recC.data))}` : ''}</span></div>
+      <div class="stat"><small>Record 1RM stimato</small><b>${recE ? fmtN(recE.e1rm) + ' kg' : '–'}</b><span>${recE ? `${fmtN(recE.carico)} × ${recE.rip} · ${esc(shortDay(recE.data))}` : ''}</span></div>
+      <div class="stat"><small>Carico massimo</small><b>${recC ? fmtN(recC.carico) + ' kg' : '–'}</b><span>${recC ? `× ${recC.rip} · ${esc(shortDay(recC.data))}` : ''}</span></div>
     </div>
     <div class="chart-title">1RM stimato per allenamento (kg)</div>
     <div class="chart" id="ehChart"></div>
@@ -1901,13 +1964,12 @@ function drawChart(el, pts, color, rec) {
   const t0 = t(pts[0]), t1 = t(pts[pts.length - 1]);
   const x = p => (t1 === t0 ? (L + W - R) / 2 : L + (t(p) - t0) / (t1 - t0) * (W - L - R));
   const y = v => T + (hi - v) / (hi - lo || 1) * (H - T - B);
-  const giorno = d => parseDate(d).toLocaleDateString('it-IT', { day: 'numeric', month: 'short' });
   let g = '';
   for (let v = lo; v <= hi + 1e-9; v += step) {
     g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="ax">${fmtN(rq(v))}</text>`;
   }
   const xl = [pts[0]].concat(pts.length > 1 ? [pts[pts.length - 1]] : []);
-  g += xl.map((p, i) => `<text x="${x(p)}" y="${H - 6}" text-anchor="${pts.length === 1 ? 'middle' : i === 0 ? 'start' : 'end'}" class="ax">${esc(giorno(p.data))}</text>`).join('');
+  g += xl.map((p, i) => `<text x="${x(p)}" y="${H - 6}" text-anchor="${pts.length === 1 ? 'middle' : i === 0 ? 'start' : 'end'}" class="ax">${esc(shortDay(p.data))}</text>`).join('');
   const path = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p).toFixed(1)},${y(p.top.e1rm).toFixed(1)}`).join('');
   const last = pts[pts.length - 1];
   const isRec = p => rec && p.top.e1rm === rec.e1rm && p.data === rec.data;
@@ -1960,9 +2022,13 @@ function switchView(v) {
 /* Eventi                                                              */
 /* ------------------------------------------------------------------ */
 
-/** Un allenamento lasciato aperto un altro giorno si chiude da solo (senza ora di fine). */
+/**
+ * Un allenamento lasciato aperto si chiude da solo (senza ora di fine) quando è di un altro giorno
+ * e da 4 ore non registri serie: così uno a cavallo della mezzanotte non si chiude a metà.
+ */
 function closeStale() {
-  if (state.cur && state.cur.data !== todayStr()) {
+  const cur = state.cur;
+  if (cur && cur.data !== todayStr() && Date.now() - (cur.lastAt || 0) > STALE_AFTER) {
     const n = curSets().length;
     endSession(true);
     if (n) toast('Ho chiuso l\'allenamento lasciato aperto');

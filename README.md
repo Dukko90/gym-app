@@ -45,7 +45,7 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 - Toccando il **numero della serie** (o tenendo premuta la riga) scegli normale / drop set / riscaldamento, segni il **cedimento** (pallino rosso) e aggiungi una nota.
 - Sotto il nome: le serie dell'ultima volta (o *Partenza* se dal 30/11/2026 non l'hai ancora fatto) (`*` = cedimento) e, se le hai chiuse tutte al massimo del range, il suggerimento **prova … kg**.
 - **✎ cambia** sostituisce un esercizio solo per oggi; **+ Esercizio per oggi** ne aggiunge uno; **+ Serie** aggiunge una riga. Il programma nel foglio non cambia. Da qui puoi anche creare un esercizio nuovo: finisce nella scheda Esercizi.
-- **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo.
+- **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo, se da 4 ore non registri serie (uno a cavallo della mezzanotte non si interrompe).
 - Nella scheda **Database**, sezione **Esercizi**: cerca per nome, filtra per gruppo muscolare, tocca un esercizio per cambiare nome, gruppo, attrezzo, passo, lateralità e note, e per vedere ultima volta e record di sempre (con lateralità svincolata, della variante scelta nel selettore; vincolata, del bilaterale). Rinominandolo, il nome cambia anche nei programmi e nelle serie già registrate. Un esercizio si elimina solo se non è in nessun programma.
 - Sezione **Programmi**: ogni programma con i suoi giorni. Toccando un giorno vedi i suoi esercizi: tocca un esercizio per serie, drop set, range, recupero, note, per sostituirlo, spostarlo in un altro giorno o toglierlo; tienilo premuto e trascinalo per cambiare l'ordine. **✎ modifica** cambia descrizione, rende attivo o elimina il programma (non quello attivo); **+ Programma** ne crea uno nuovo, vuoto o copiato da un altro.
 - **Bilaterale | Monolaterale** c'è solo per gli esercizi con lateralità *svincolata* e vale per la riga del programma: lo stesso esercizio può essere a un braccio/gamba in un giorno e a due in un altro (si cambia solo nell'editor della riga del programma; sulla card dell'allenamento si vede ma non si tocca). Aggiunto a un giorno o per oggi parte dalla variante che hai fatto l'ultima volta. Le serie lo ricordano (Log, colonna N), così ultima volta, suggerimento di carico e storico non mescolano le due varianti.
@@ -87,20 +87,19 @@ Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così i
 | `deleteSession` | `id` | Elimina la sessione e tutte le sue serie |
 | `session` | `id` | Una sessione con le sue serie |
 | `sessions` | `limit`, `offset` | Elenco delle sessioni dalla più recente, con serie, esercizi e volume |
-| `history` | `esercizio`, `limit`, `mono?` | Storico di un esercizio per sessione (carico massimo, miglior e1RM, volume) e record di sempre. Con `mono` solo le serie a un braccio/gamba (`true`) o a due (`false`) |
+| `history` | `esercizio`, `limit`, `mono?` | Le sessioni di un esercizio, dalla più recente, con le loro serie (record e 1RM stimato li calcola l'app). Con `mono` solo le serie a un braccio/gamba (`true`) o a due (`false`) |
 | `saveExercise` | `vecchioNome?`, `esercizio: { nome, gruppo, attrezzo, passo, monoBi, note, nuovo }` | Crea o modifica un esercizio. Rinominandolo, il nome cambia anche in Programma, Log e Archivio |
 | `deleteExercise` | `nome` | Elimina un esercizio dal database (rifiuta se è ancora in un programma; le serie registrate restano) |
-| `setPasso` | `nome`, `passo` | Passo dei pulsanti − / + per un esercizio (vuoto = predefinito dell'attrezzo) |
 | `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note, mono }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo. Con la sola `descrizione` cambia la descrizione |
 | `deleteProgram` | `programma` | Elimina un programma e i suoi esercizi (rifiuta quello attivo) |
 | `setSettings` | `programmaAttivo?`, `recupero?` | Cambia programma attivo e recupero predefinito (Impostazioni B2, B3) |
 
-Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K, Log O:P, Dashboard) restano formule. Quando una scheda si allunga, bande e formati si allargano con lei.
+Lo script scrive solo le colonne di dati: le colonne calcolate (Esercizi C e H:K, Log O:P, Dashboard) restano formule. Le formule di Esercizi, Log e Archivio stanno nella riga di intestazione, così eliminare o riordinare le righe dei dati non le cancella. Quando una scheda si allunga, bande e formati si allargano con lei.
 
 ## Sicurezza
 
 - Il token sta solo nelle proprietà dello script e nel telefono, mai nel repo. Per cambiarlo esegui `resetToken()` e aggiorna il token nell'app.
-- Il token viaggia nel corpo della richiesta e non compare mai in un indirizzo.
+- Il token viaggia nel corpo della richiesta e non compare mai in un indirizzo: lo script rifiuta le richieste GET.
 - Lo script scrive i testi in modo che il foglio non li scambi mai per formule; un nome di esercizio non può cominciare con `=`, `+` o `@`.
 - Il repo è pubblico ma contiene solo codice: nessun dato del foglio.
 
