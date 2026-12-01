@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-01.3';
+const APP_VERSION = '2026-12-01.4';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -35,7 +35,9 @@ const DISCHI_TUTTI = [25, 20, 15, 10, 5, 2.5, 2, 1.25, 1, 0.5];
 const BARRA_DEF = { 'bilanciere': 20, 'bilanciere ez': 10 }; // peso del bilanciere per attrezzo
 const STATS_MAX_AGE = 5 * 60 * 1000;
 const STATS_SETTIMANE = 26; // i Progressi leggono le ultime 26 settimane
-const RANGE_SETT = [10, 20]; // serie a settimana per gruppo muscolare: fascia di riferimento
+// serie a settimana per gruppo muscolare: fascia di riferimento se nel foglio (Impostazioni O:R) non c'è
+const VOL_DEF = { S: [10, 20], RD: [10, 22], T: [4, 12], Bi: [8, 16], P: [10, 20], FD: [0, 8], SD: [10, 22], Tr: [8, 16], A: [4, 8], Q: [10, 20], Hs: [8, 16], G: [8, 16], Pl: [8, 16] };
+const VOL_ALTRO = [10, 20];
 
 const state = {
   cfg: store.get('cfg', { url: '', token: '' }),
@@ -284,7 +286,13 @@ function queue(op) {
   }
   if (op.type === 'settings') {
     const prev = state.outbox.find(o => free(o) && o.type === 'settings');
-    if (prev) { Object.assign(prev.patch, op.patch); saveOutbox(); return; }
+    if (prev) {
+      const volumi = prev.patch.volumi && op.patch.volumi ? { ...prev.patch.volumi, ...op.patch.volumi } : null;
+      Object.assign(prev.patch, op.patch);
+      if (volumi) prev.patch.volumi = volumi;
+      saveOutbox();
+      return;
+    }
   }
   state.outbox.push(op);
   saveOutbox();
@@ -1123,10 +1131,10 @@ function validName(nome, old = null) {
 
 /** Nuovo esercizio: subito sul telefono, poi nel foglio. */
 function addExerciseLocal(f) {
-  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monoBi: Boolean(f.monoBi), note: f.note || '', ultimaData: '' });
+  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monoBi: Boolean(f.monoBi), note: f.note || '', secondari: f.secondari || [], ultimaData: '' });
   boot().esercizi.push(e);
   saveBoot();
-  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, note: e.note, nuovo: true } });
+  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, note: e.note, secondari: e.secondari, nuovo: true } });
   flush();
   return e;
 }
@@ -1207,7 +1215,7 @@ function latTxt(on) {
 /** Scheda di un esercizio: nuovo (ex = null) o da modificare. */
 function openExerciseEdit(ex, pre = {}) {
   const b = boot();
-  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '' };
+  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '', secondari: [] };
   const mb0 = ex ? monoBi(ex.nome) : false;
   const usi = ex ? usageOf(ex.nome) : [];
   const attrezzi = (b.attrezzi || []).map(a => a.nome);
@@ -1227,6 +1235,9 @@ function openExerciseEdit(ex, pre = {}) {
         <select id="eeAttr"><option value="">—</option>${attrezzi.map(a => `<option${norm(a) === norm(e.attrezzo) ? ' selected' : ''}>${esc(a)}</option>`).join('')}</select>
       </label>
     </div>
+    <div class="field">Muscoli secondari <span class="small">(contano mezza serie nei Progressi)</span>
+      <div class="chips wrap" id="eeSec">${(b.gruppi || []).map(g => `<button type="button" class="chip${(e.secondari || []).some(c => norm(c) === norm(g.codice)) ? ' on' : ''}" data-c="${esc(g.codice)}">${esc(g.nome)}</button>`).join('')}</div>
+    </div>
     <label class="field">Passo − / + del carico (kg)
       <input id="eePasso" type="text" inputmode="decimal" autocomplete="off" value="${e.passoProprio ? fmtN(e.passoProprio) : ''}" placeholder="${def ? 'predefinito dell\'attrezzo: ' + fmtN(def) : 'predefinito: ' + fmtN(PASSO_DEF)}">
     </label>
@@ -1242,6 +1253,13 @@ function openExerciseEdit(ex, pre = {}) {
     ${ex ? '<div class="sp"></div><button class="btn danger" id="eeDel">Elimina esercizio</button>' : ''}
   `, body => {
     const mbBtn = $('#eeMonoBi', body);
+    const secOn = () => {
+      const g = $('#eeGruppo', body).value;
+      $$('#eeSec .chip', body).forEach(c => { c.disabled = Boolean(g) && norm(c.dataset.c) === norm(g); if (c.disabled) c.classList.remove('on'); });
+    };
+    $$('#eeSec .chip', body).forEach(c => { c.onclick = () => c.classList.toggle('on'); });
+    $('#eeGruppo', body).addEventListener('change', secOn);
+    secOn();
     let variante = ex ? monoDef(ex.nome) : false;
     const stats = () => { if (ex) drawExStats(ex.nome, mbBtn.classList.contains('on'), variante, v => { variante = v; stats(); }); };
     mbBtn.onclick = () => { const on = mbBtn.classList.toggle('on'); mbBtn.textContent = on ? 'Svincolata' : 'Vincolata'; $('#eeLatTxt', body).textContent = latTxt(on); stats(); };
@@ -1259,6 +1277,7 @@ function openExerciseEdit(ex, pre = {}) {
       const f = {
         nome, gruppo: $('#eeGruppo', body).value, attrezzo: $('#eeAttr', body).value,
         passoProprio: passo > 0 ? rq(passo) : null, monoBi: mbBtn.classList.contains('on'), note: $('#eeNote', body).value.trim(),
+        secondari: $$('#eeSec .chip.on', body).map(c => c.dataset.c),
       };
       if (!ex) {
         addExerciseLocal(f);
@@ -1269,7 +1288,7 @@ function openExerciseEdit(ex, pre = {}) {
         fillExercise(ex);
         if (old !== nome) renameLocal(old, nome);
         saveBoot();
-        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, note: f.note } });
+        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, note: f.note, secondari: f.secondari } });
         flush();
         toast('Esercizio salvato');
       }
@@ -2304,6 +2323,8 @@ function drawProgress() {
   const sessions = statsSessions();
   box.innerHTML = (state.statsError ? `<p class="muted small pg-err">Dati di ${esc(new Date(state.stats.at).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}: ${esc(state.statsError)}</p>` : '')
     + weeklyHtml(sets) + bilancioHtml(sets, sessions);
+  const ve = $('#volEdit', box);
+  if (ve) ve.onclick = () => openVolumi();
   const prev = $('#wkPrev', box), next = $('#wkNext', box);
   if (prev) prev.onclick = () => { state.progWeek++; drawProgress(); };
   if (next) next.onclick = () => { state.progWeek = Math.max(0, state.progWeek - 1); drawProgress(); };
@@ -2316,7 +2337,19 @@ function drawProgress() {
   }
 }
 
-/** Serie a settimana per gruppo muscolare (gruppo di oggi dell'esercizio): riscaldamento escluso. */
+/** Fascia di serie a settimana di un gruppo: dal foglio, altrimenti quella predefinita. */
+function volOf(g) {
+  if (g && (g.min !== undefined || g.max !== undefined) && (g.min !== null || g.max !== null)) {
+    const d = VOL_DEF[g.codice] || VOL_ALTRO;
+    return [g.min ?? d[0], g.max ?? d[1]];
+  }
+  return (g && VOL_DEF[g.codice]) || VOL_ALTRO;
+}
+
+/**
+ * Serie a settimana per gruppo muscolare (gruppi di oggi dell'esercizio), riscaldamento escluso:
+ * 1 serie al gruppo principale, mezza a ogni secondario.
+ */
 function weeklyHtml(sets) {
   const oggi = mondayOf(todayStr());
   const primo = sets.reduce((m, s) => (!m || s.data < m ? s.data : m), '');
@@ -2324,50 +2357,93 @@ function weeklyHtml(sets) {
   const maxBack = Math.max(0, Math.round((parseDate(oggi) - parseDate(minWeek)) / (7 * 86400000)));
   state.progWeek = Math.min(state.progWeek, maxBack);
   const lun = addDays(oggi, -7 * state.progWeek);
+  const gruppi = (boot().gruppi || []).map(g => ({ ...g }));
+  const gOf = code => gruppi.find(g => norm(g.codice) === norm(code)) || null;
   const conta = m => {
     const out = {};
+    const add = (nome, campo, v) => { const o = out[nome] = out[nome] || { dir: 0, sec: 0 }; o[campo] += v; };
     const fine = addDays(m, 6);
     sets.forEach(s => {
       if (s.tipo === 'riscaldamento' || s.data < m || s.data > fine) return;
       const ex = exOf(s.esercizio);
-      const g = (ex && ex.gruppoMuscolare) || 'Senza gruppo';
-      out[g] = (out[g] || 0) + 1;
+      const princ = ex && ex.gruppo ? gOf(ex.gruppo) : null;
+      add(princ ? princ.nome : (ex && ex.gruppoMuscolare) || 'Senza gruppo', 'dir', 1);
+      ((ex && ex.secondari) || []).forEach(c => {
+        const g = gOf(c);
+        if (g && g !== princ) add(g.nome, 'sec', 0.5);
+      });
     });
     return out;
   };
+  const tot = x => (x ? x.dir + x.sec : 0);
   const c = conta(lun);
   // media delle 4 settimane prima di questa, solo da quando ci sono dati
   const prima = [1, 2, 3, 4].map(i => addDays(lun, -7 * i)).filter(m => m >= minWeek);
   const medie = {};
   if (prima.length) {
-    prima.map(conta).forEach(x => Object.entries(x).forEach(([g, n]) => { medie[g] = (medie[g] || 0) + n; }));
+    prima.map(conta).forEach(x => Object.entries(x).forEach(([g, n]) => { medie[g] = (medie[g] || 0) + tot(n); }));
     Object.keys(medie).forEach(g => { medie[g] = Math.round(medie[g] / prima.length * 10) / 10; });
   }
-  const gruppi = (boot().gruppi || []).map(g => g.nome);
-  Object.keys(c).concat(Object.keys(medie)).forEach(g => { if (!gruppi.includes(g)) gruppi.push(g); });
-  const tot = Object.values(c).reduce((a, b) => a + b, 0);
-  const scala = Math.max(RANGE_SETT[1] + 5, ...Object.values(c), ...Object.values(medie));
+  const nomi = gruppi.map(g => g.nome);
+  Object.keys(c).concat(Object.keys(medie)).forEach(g => { if (!nomi.includes(g)) nomi.push(g); });
+  const dirette = Object.values(c).reduce((a, b) => a + b.dir, 0);
+  const vols = nomi.map(n => volOf(gruppi.find(g => g.nome === n)));
+  const scala = Math.max(...vols.map(v => v[1] + 2), ...Object.values(c).map(tot), ...Object.values(medie));
   const pc = v => (v / scala * 100).toFixed(1) + '%';
   const fineSett = addDays(lun, 6);
   const quando = state.progWeek === 0 ? 'questa settimana' : state.progWeek === 1 ? 'la settimana scorsa' : `${state.progWeek} settimane fa`;
-  const rows = gruppi.map(g => {
-    const n = c[g] || 0, m = medie[g];
-    const inBand = n >= RANGE_SETT[0] && n <= RANGE_SETT[1];
-    return `<div class="mg"><span class="mg-n">${esc(g)}</span>
-      <span class="mg-bar"><i class="band" style="left:${pc(RANGE_SETT[0])};width:${pc(RANGE_SETT[1] - RANGE_SETT[0])}"></i>
-        ${n ? `<i class="fill" style="width:${pc(n)}"></i>` : ''}${m !== undefined ? `<i class="avg" style="left:${pc(m)}" title="media ${fmtN(m)}"></i>` : ''}</span>
-      <span class="mg-v${inBand ? ' ok' : n ? '' : ' zero'}">${n}</span></div>`;
+  const rows = nomi.map((g, i) => {
+    const x = c[g] || { dir: 0, sec: 0 }, n = tot(x), m = medie[g];
+    const [lo, hi] = vols[i];
+    const inBand = n >= lo && n <= hi && n > 0;
+    return `<div class="mg"><span class="mg-n">${esc(g)}<small>${lo}–${hi}</small></span>
+      <span class="mg-bar"><i class="band" style="left:${pc(lo)};width:${pc(hi - lo)}"></i>
+        ${x.dir ? `<i class="fill" style="width:${pc(x.dir)}"></i>` : ''}${x.sec ? `<i class="fill sec" style="left:${pc(x.dir)};width:${pc(x.sec)}"></i>` : ''}${m !== undefined ? `<i class="avg" style="left:${pc(m)}" title="media ${fmtN(m)}"></i>` : ''}</span>
+      <span class="mg-v${inBand ? ' ok' : n ? '' : ' zero'}">${fmtN(n)}</span></div>`;
   }).join('');
   return `<div class="card pg-card">
-    <h2>Serie a settimana per muscolo</h2>
+    <div class="pg-title"><h2>Serie a settimana per muscolo</h2><button class="pill" id="volEdit">✎ fasce</button></div>
     <div class="wk-nav">
       <button class="qb" id="wkPrev" ${state.progWeek >= maxBack ? 'disabled' : ''} aria-label="Settimana prima">‹</button>
-      <div><b>${esc(shortDay(lun))} – ${esc(shortDay(fineSett))}</b><small>${esc(quando)} · ${tot} serie</small></div>
+      <div><b>${esc(shortDay(lun))} – ${esc(shortDay(fineSett))}</b><small>${esc(quando)} · ${dirette} serie</small></div>
       <button class="qb" id="wkNext" ${state.progWeek === 0 ? 'disabled' : ''} aria-label="Settimana dopo">›</button>
     </div>
     <div class="mg-list">${rows}</div>
-    <p class="muted small">Fascia verde: ${RANGE_SETT[0]}–${RANGE_SETT[1]} serie a settimana. Contano le serie normali e i drop set, non il riscaldamento.${prima.length ? ` La lineetta è la media delle ${prima.length === 1 ? 'settimana' : prima.length + ' settimane'} prima.` : ''}</p>
+    <div class="mg-legend"><span><i class="lg fill"></i>dirette</span><span><i class="lg sec"></i>da secondario (½)</span><span><i class="lg band"></i>fascia</span>${prima.length ? '<span><i class="lg avg"></i>media prima</span>' : ''}</div>
+    <p class="muted small">Ogni serie conta 1 per il muscolo principale e ½ per ogni secondario (Database → Esercizi). Riscaldamento escluso, drop set compresi.${prima.length ? ` La lineetta è la media delle ${prima.length === 1 ? 'settimana' : prima.length + ' settimane'} prima.` : ''}</p>
   </div>`;
+}
+
+/** Fasce di serie a settimana per ogni gruppo: si salvano nel foglio (Impostazioni O:R). */
+function openVolumi() {
+  const gruppi = boot().gruppi || [];
+  openSheet(`<h2>Fasce di serie a settimana</h2>
+    <p class="sheet-sub">Minimo e massimo per gruppo muscolare. Si salvano nel foglio (Impostazioni).</p>
+    <div class="vol-list">${gruppi.map(g => { const [lo, hi] = volOf(g); return `<div class="vol-row" data-c="${esc(g.codice)}">
+      <span>${esc(g.nome)}</span>
+      <input class="qv" inputmode="numeric" enterkeyhint="next" value="${lo}" aria-label="Minimo ${esc(g.nome)}">
+      <span class="muted">–</span>
+      <input class="qv" inputmode="numeric" enterkeyhint="done" value="${hi}" aria-label="Massimo ${esc(g.nome)}"></div>`; }).join('')}</div>
+    <div class="sp lg"></div>
+    <button class="btn" id="volSave">Salva</button>`, body => {
+    $$('.vol-row input', body).forEach(selectOnFocus);
+    $('#volSave', body).onclick = () => {
+      const volumi = {};
+      for (const r of $$('.vol-row', body)) {
+        const [a, b] = $$('input', r).map(i => Math.round(numIn(i.value)));
+        if (a < 0 || b < 0 || a > b) { toast(`Fascia non valida per ${$('span', r).textContent}`); return; }
+        const g = gruppi.find(x => x.codice === r.dataset.c);
+        const [lo, hi] = volOf(g);
+        if (a !== lo || b !== hi || g.min === undefined) volumi[g.codice] = { min: a, max: b };
+        g.min = a; g.max = b;
+      }
+      saveBoot();
+      if (Object.keys(volumi).length) { queue({ type: 'settings', patch: { volumi } }); flush(); }
+      closeSheet();
+      toast('Fasce salvate');
+      drawProgress();
+    };
+  });
 }
 
 /** Blocchi di allenamenti consecutivi con lo stesso programma (un bimestre), dal più recente. */

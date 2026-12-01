@@ -59,8 +59,24 @@ function progCols_(sheet) { return colonne_(sheet, P_MONO); }
 function chiaveUltime_(nome, mono) { return key_(nome) + (mono ? '|mono' : ''); }
 
 // Esercizi: A Esercizio, B Gruppo (codice), C Gruppo muscolare (formula), D Attrezzo, E Passo (kg),
-// F Monolaterale, G Note, H:K ultima volta e record (formule)
+// F Monolaterale, G Note, H:K ultima volta e record (formule), L Secondari (codici dei gruppi, contano mezza serie)
 const ES_COLS = 11;
+const ES_SEC = 11; // indice della colonna L
+/** Colonne di Esercizi da leggere: con la colonna Secondari (L) se c'è. */
+function esCols_(sheet) {
+  if (COLS_.Esercizi === undefined) {
+    COLS_.Esercizi = sheet.getMaxColumns() > ES_SEC && String(sheet.getRange(1, ES_SEC + 1).getValue()).trim() === 'Secondari'
+      ? ES_SEC + 1 : ES_COLS;
+  }
+  return COLS_.Esercizi;
+}
+/** "Tr, FD" o ['Tr', 'FD'] → ['Tr', 'FD'] (senza doppioni e vuoti). */
+function codici_(v) {
+  const list = Array.isArray(v) ? v : String(v || '').split(/[,;\s]+/);
+  const out = [];
+  list.map(x => String(x || '').trim()).filter(Boolean).forEach(x => { if (out.indexOf(x) < 0) out.push(x); });
+  return out;
+}
 
 // Sessioni: A ID, B Data, C Programma, D Giorno, E Inizio, F Fine, G Note
 const SES_COLS = 7;
@@ -354,13 +370,28 @@ function blocchi_(idx) {
 
 /**
  * Impostazioni: A:B valori (B2 programma attivo, B3 recupero), D:E programmi,
- * G giorni, I:J codici dei gruppi muscolari, L:M passo predefinito per attrezzo.
+ * G giorni, I:J codici dei gruppi muscolari, L:M passo predefinito per attrezzo,
+ * O:R serie a settimana per gruppo (O codice, P nome = formula, Q minimo, R massimo; può mancare).
  */
+const IMP_VOL = 14; // indice della colonna O
 function impostazioni_() {
   const s = sheet_(SH.IMPOSTAZIONI);
-  const v = s.getRange(1, 1, Math.max(s.getLastRow(), 3), 13).getValues().slice(1);
+  const nCol = Math.min(s.getMaxColumns(), IMP_VOL + 4);
+  const v = s.getRange(1, 1, Math.max(s.getLastRow(), 3), nCol).getValues().slice(1);
   const col = (c, d) => v.filter(r => String(r[c]).trim() !== '').map(r => ({ a: String(r[c]).trim(), b: r[d] }));
-  const gruppi = col(8, 9).map(x => ({ codice: x.a, nome: String(x.b || '').trim() }));
+  const vol = {};
+  if (nCol >= IMP_VOL + 4) {
+    v.forEach(r => {
+      const c = String(r[IMP_VOL] || '').trim();
+      if (c) vol[key_(c)] = { min: numOrNull_(r[IMP_VOL + 2]), max: numOrNull_(r[IMP_VOL + 3]) };
+    });
+  }
+  const gruppi = col(8, 9).map(x => {
+    const g = { codice: x.a, nome: String(x.b || '').trim() };
+    const f = vol[key_(x.a)];
+    if (f) { g.min = f.min; g.max = f.max; }
+    return g;
+  });
   const attrezzi = col(11, 12).map(x => ({ nome: x.a, passo: numOrNull_(x.b) }));
   const gruppoNome = {};
   gruppi.forEach(g => { gruppoNome[key_(g.codice)] = g.nome; });
@@ -393,11 +424,12 @@ function esercizioDaRiga_(r, imp) {
     passoProprio: passoProprio,
     monoBi: si_(r[5]), // colonna F "Mono/bi": si fa sia a due lati sia a uno (selettore Bilaterale | Monolaterale)
     note: String(r[6] || '').trim(),
+    secondari: codici_(r[ES_SEC]), // colonna L: gruppi lavorati in parte (mezza serie)
     ultimaData: cellDate_(r[7]), // dalla formula H (Log + Archivio)
   };
 }
 
-function eserciziRows_() { return righe_(sheet_(SH.ESERCIZI), ES_COLS); }
+function eserciziRows_() { return righe_(sheet_(SH.ESERCIZI), esCols_); }
 
 function esercizi_(imp) {
   const e = eserciziRows_();
@@ -994,7 +1026,7 @@ function saveExercise_(vecchioNome, e) {
   const cur = es.byKey[key_(vecchioNome || nome)] || null;
   if (cur && key_(nome) !== key_(cur.nome) && es.byKey[key_(nome)]) throw new Error('Esiste già un esercizio chiamato ' + nome);
   if (cur && e.nuovo && !vecchioNome) throw new Error('Esiste già un esercizio chiamato ' + cur.nome);
-  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '' };
+  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '', secondari: [] };
   const mb = e.monoBi !== undefined ? e.monoBi : e.monolaterale;
   const v = {
     gruppo: e.gruppo !== undefined ? String(e.gruppo || '').trim() : prev.gruppo,
@@ -1002,6 +1034,7 @@ function saveExercise_(vecchioNome, e) {
     passo: e.passo !== undefined ? numOrNull_(e.passo) : prev.passoProprio,
     monoBi: mb !== undefined ? si_(mb) : prev.monoBi,
     note: e.note !== undefined ? String(e.note || '').trim() : prev.note,
+    secondari: e.secondari !== undefined ? codici_(e.secondari) : prev.secondari || [],
   };
   if (v.passo !== null && v.passo <= 0) v.passo = null;
   const s = es.sheet;
@@ -1014,8 +1047,9 @@ function saveExercise_(vecchioNome, e) {
   }
   s.getRange(rowNum, 1, 1, 2).setValues([[txt_(nome), txt_(v.gruppo)]]);
   s.getRange(rowNum, 4, 1, 4).setValues([[txt_(v.attrezzo), v.passo === null ? '' : v.passo, v.monoBi ? 'sì' : '', txt_(v.note)]]);
+  if (esCols_(s) > ES_SEC) s.getRange(rowNum, ES_SEC + 1).setValue(txt_(v.secondari.join(', ')));
   if (cur && nome !== cur.nome) rinomina_(cur.nome, nome);
-  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : ''], imp);
+  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : '', '', '', '', v.secondari], imp);
   out.ultimaData = cur ? cur.ultimaData : '';
   return out;
 }
@@ -1174,5 +1208,31 @@ function setSettings_(req) {
     imp.sheet.getRange('B3').setValue(r);
     imp.recupero = r;
   }
+  if (req.volumi && typeof req.volumi === 'object') setVolumi_(imp.sheet, req.volumi);
   return { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero };
+}
+
+/**
+ * Serie a settimana per gruppo: { codice: { min, max } } → Impostazioni O:R.
+ * Aggiorna la riga del gruppo (o ne aggiunge una in fondo alla tabella); P è una formula e non si tocca.
+ */
+function setVolumi_(s, volumi) {
+  if (s.getMaxColumns() < IMP_VOL + 4) s.insertColumnsAfter(s.getMaxColumns(), IMP_VOL + 4 - s.getMaxColumns());
+  const last = Math.max(s.getLastRow(), 2);
+  const codici = s.getRange(2, IMP_VOL + 1, last - 1, 1).getValues().map(r => key_(r[0]));
+  let fine = codici.reduce((m, c, i) => (c ? i + 2 : m), 1);
+  Object.keys(volumi).forEach(c => {
+    const f = volumi[c] || {};
+    const min = numOrNull_(f.min), max = numOrNull_(f.max);
+    if ((min !== null && min < 0) || (max !== null && max < 0) || (min !== null && max !== null && min > max)) {
+      throw new Error('Fascia non valida per ' + c);
+    }
+    let row = codici.indexOf(key_(c)) + 2;
+    if (row < 2) {
+      row = ++fine;
+      if (row > s.getMaxRows()) s.insertRowsAfter(s.getMaxRows(), row - s.getMaxRows());
+      s.getRange(row, IMP_VOL + 1).setValue(txt_(c));
+    }
+    s.getRange(row, IMP_VOL + 3, 1, 2).setValues([[min === null ? '' : min, max === null ? '' : max]]);
+  });
 }
