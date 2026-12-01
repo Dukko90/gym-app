@@ -140,6 +140,11 @@ function handle_(req) {
         return json_(Object.assign({ ok: true }, sessions_(req.limit, req.offset)));
       case 'history':
         return json_(Object.assign({ ok: true }, history_(req.esercizio, req.limit, req.mono)));
+      case 'stats':
+        return json_(Object.assign({ ok: true }, stats_(req.dal)));
+      // backup
+      case 'backup':
+        return json_({ ok: true, backup: withLock_(() => backup_()) });
       // programma ed esercizi
       case 'saveExercise':
         return json_({ ok: true, esercizio: withLock_(() => saveExercise_(req.vecchioNome, req.esercizio || {})) });
@@ -517,15 +522,17 @@ function bootstrap_() {
   const imp = impostazioni_();
   const es = esercizi_(imp);
   const sessioni = sessioniRows_().rows.map(rowToSession_).filter(s => s.id);
+  const log = logRows_().rows;
   return {
-    impostazioni: { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero },
+    impostazioni: { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero, backup: ultimoBackup_() },
     programmi: imp.programmi,
     giorni: imp.giorni,
     gruppi: imp.gruppi,
     attrezzi: imp.attrezzi,
     esercizi: es.list.map(e => { const o = Object.assign({}, e); delete o.row; return o; }),
     programma: programma_(),
-    ultime: ultime_(es),
+    ultime: ultime_(es, log),
+    record: record_(log),
     giorniUltimi: giorniUltimi_(sessioni),
     sessioniRecenti: sessioni.sort(cmpSessioni_).slice(0, 5),
     oggi: fmtDate_(new Date()),
@@ -538,9 +545,9 @@ function bootstrap_() {
  * Legge il Log; l'Archivio solo per gli esercizi che lì non ci sono ma hanno
  * un'ultima volta (succede quando torni al programma dell'altro bimestre).
  */
-function ultime_(es) {
+function ultime_(es, log) {
   const out = {};
-  ultimeDa_(logRows_().rows, out);
+  ultimeDa_(log || logRows_().rows, out);
   const mancano = es.list.some(e => e.ultimaData && !out[chiaveUltime_(e.nome, false)] && !out[chiaveUltime_(e.nome, true)]);
   if (mancano) {
     const arch = {};
@@ -569,6 +576,40 @@ function ultimeDa_(rows, out) {
       cur.serie.push(s);
     }
   });
+}
+
+/** 1RM stimato (Epley), come nell'app: carico × (1 + rip / 30), arrotondato a 0,1. */
+function e1rm_(carico, rip) {
+  return carico > 0 && rip > 0 ? Math.round(carico * (1 + rip / 30) * 10) / 10 : 0;
+}
+
+/**
+ * Record di sempre di ogni esercizio (bilaterale e monolaterale separati), da Log e Archivio,
+ * senza riscaldamento e senza i valori di partenza:
+ * { chiave: { e1rm, carico, rip, data, sessione, maxCarico, maxRip, maxData, maxSessione } }.
+ * L'app li usa per il riepilogo di fine allenamento (record battuti).
+ */
+function record_(log) {
+  const out = {};
+  archivioRows_().rows.concat(log || logRows_().rows).forEach(r => {
+    const nome = String(r[L.ES] || '').trim();
+    if (!nome) return;
+    const s = rowToSet_(r);
+    if (s.tipo === 'riscaldamento' || s.carico <= 0 || s.rip <= 0) return;
+    const k = chiaveUltime_(nome, s.mono);
+    const e = e1rm_(s.carico, s.rip);
+    const cur = out[k];
+    if (!cur) {
+      out[k] = { e1rm: e, carico: s.carico, rip: s.rip, data: s.data, sessione: s.sessione,
+        maxCarico: s.carico, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione };
+      return;
+    }
+    if (e > cur.e1rm) Object.assign(cur, { e1rm: e, carico: s.carico, rip: s.rip, data: s.data, sessione: s.sessione });
+    if (s.carico > cur.maxCarico || (s.carico === cur.maxCarico && s.rip > cur.maxRip)) {
+      Object.assign(cur, { maxCarico: s.carico, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione });
+    }
+  });
+  return out;
 }
 
 /** Ultima data di ogni giorno, per programma: { A: { 'Pull 1': '2026-11-27' } }. */
@@ -840,6 +881,98 @@ function history_(esercizio, limit, mono) {
     totaleSessioni: sessioni.length,
     sessioni: sessioni.slice(0, limit),
   };
+}
+
+/**
+ * Dati per la sezione Progressi dell'app (serie a settimana per gruppo muscolare, bilancio del bimestre):
+ * tutte le serie e le sessioni dalla data dal (yyyy-MM-dd; di default 26 settimane fa), da Log e Archivio.
+ * Le serie sono compatte: [id, data, sessione, esercizio, carico, rip, tipo, mono (0/1)].
+ */
+function stats_(dal) {
+  let da = String(dal || '').trim();
+  if (!da) {
+    const d = new Date();
+    d.setDate(d.getDate() - 26 * 7);
+    da = fmtDate_(d);
+  }
+  parseDate_(da); // solleva un errore se non è una data
+  const serie = [];
+  archivioRows_().rows.concat(logRows_().rows).forEach(r => {
+    if (!String(r[L.ES] || '').trim()) return;
+    const s = rowToSet_(r);
+    if (!s.data || s.data < da) return;
+    serie.push([s.id, s.data, s.sessione, s.esercizio, s.carico, s.rip, s.tipo, s.mono ? 1 : 0]);
+  });
+  const sessioni = sessioniRows_().rows.map(rowToSession_)
+    .filter(s => s.id && s.data && s.data >= da)
+    .map(s => ({ id: s.id, data: s.data, programma: s.programma, giorno: s.giorno, inizio: s.inizio, fine: s.fine }));
+  return { dal: da, serie: serie, sessioni: sessioni };
+}
+
+/* ------------------------------------------------------------------ */
+/* Backup settimanale                                                  */
+/* ------------------------------------------------------------------ */
+
+const BACKUP_CARTELLA = 'Backup Scheda allenamento';
+const BACKUP_TENUTI = 8; // le copie più vecchie finiscono nel cestino di Drive (recuperabili per 30 giorni)
+
+/**
+ * Attiva il backup automatico (esegui una volta dall'editor): ogni lunedì tra le 3 e le 4 di notte
+ * una copia del foglio finisce nella cartella "Backup Scheda allenamento", accanto al foglio.
+ * Fa subito anche il primo backup. Rieseguirla non crea doppioni del trigger.
+ */
+function installaBackup() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'backupSettimanale')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('backupSettimanale').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(3).create();
+  PropertiesService.getScriptProperties().setProperty('BACKUP_AUTO', 'sì');
+  const b = withLock_(() => backup_());
+  Logger.log('Backup automatico attivo (ogni lunedì notte). Primo backup: %s', b.nome);
+}
+
+/** Lo chiama il trigger settimanale. */
+function backupSettimanale() {
+  withLock_(() => backup_());
+}
+
+/**
+ * Copia del foglio nella cartella dei backup (la crea se manca). Un backup dello stesso giorno
+ * sostituisce quello di prima; oltre BACKUP_TENUTI copie le più vecchie vanno nel cestino.
+ */
+function backup_() {
+  const ss = ss_();
+  const file = DriveApp.getFileById(ss.getId());
+  const parents = file.getParents();
+  const parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+  const it = parent.getFoldersByName(BACKUP_CARTELLA);
+  const folder = it.hasNext() ? it.next() : parent.createFolder(BACKUP_CARTELLA);
+  const adesso = new Date();
+  const prefisso = ss.getName() + ' - backup ';
+  const nome = prefisso + fmtDate_(adesso);
+  const copie = [];
+  const fi = folder.getFiles();
+  while (fi.hasNext()) {
+    const f = fi.next();
+    if (f.getName() === nome) f.setTrashed(true);
+    else if (f.getName().indexOf(prefisso) === 0) copie.push(f);
+  }
+  const copia = file.makeCopy(nome, folder);
+  copie.sort((a, b) => b.getDateCreated().getTime() - a.getDateCreated().getTime());
+  copie.slice(BACKUP_TENUTI - 1).forEach(f => f.setTrashed(true));
+  const quando = Utilities.formatDate(adesso, tz_(), 'yyyy-MM-dd HH:mm');
+  PropertiesService.getScriptProperties().setProperty('BACKUP_ULTIMO', quando);
+  return { quando: quando, nome: nome, cartella: BACKUP_CARTELLA, url: copia.getUrl(), automatico: backupAttivo_() };
+}
+
+/** Il trigger settimanale è stato installato (lo segna installaBackup). */
+function backupAttivo_() {
+  return PropertiesService.getScriptProperties().getProperty('BACKUP_AUTO') === 'sì';
+}
+
+/** Per le Impostazioni dell'app: { quando: 'yyyy-MM-dd HH:mm' o '', automatico }. */
+function ultimoBackup_() {
+  return { quando: PropertiesService.getScriptProperties().getProperty('BACKUP_ULTIMO') || '', automatico: backupAttivo_() };
 }
 
 /* ------------------------------------------------------------------ */

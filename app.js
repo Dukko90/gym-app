@@ -24,12 +24,18 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-01.2';
+const APP_VERSION = '2026-12-01.3';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
 const API_TIMEOUT = 45 * 1000; // oltre, la chiamata si considera persa e l'operazione resta in coda
 const STALE_AFTER = 4 * 60 * 60 * 1000; // un allenamento senza serie da 4 ore, di un altro giorno, si chiude da solo
+const DISCHI_DEF = [25, 20, 15, 10, 5, 2.5, 1.25]; // dischi della palestra (ce ne sono quante coppie servono)
+const DISCHI_TUTTI = [25, 20, 15, 10, 5, 2.5, 2, 1.25, 1, 0.5];
+const BARRA_DEF = { 'bilanciere': 20, 'bilanciere ez': 10 }; // peso del bilanciere per attrezzo
+const STATS_MAX_AGE = 5 * 60 * 1000;
+const STATS_SETTIMANE = 26; // i Progressi leggono le ultime 26 settimane
+const RANGE_SETT = [10, 20]; // serie a settimana per gruppo muscolare: fascia di riferimento
 
 const state = {
   cfg: store.get('cfg', { url: '', token: '' }),
@@ -42,7 +48,12 @@ const state = {
   timer: store.get('timer', null),   // recupero: { end, total, label }
   view: 'workout',
   dbTab: store.get('dbTab', 'ex'), // Database: 'ex' esercizi, 'prog' programmi
-  histTab: store.get('histTab', 'sess'), // Storico: 'sess' allenamenti, 'ex' esercizi
+  histTab: store.get('histTab', 'sess'), // Storico: 'sess' allenamenti, 'ex' esercizi, 'prog' progressi
+  dischi: store.get('dischi', { dischi: DISCHI_DEF, barre: {} }), // calcolo dei dischi: dischi che hai, bilanciere per esercizio
+  stats: store.get('stats', null),   // Progressi: { at, dal, serie, sessioni } dal foglio
+  statsError: '',
+  progWeek: 0,   // settimana mostrata nei Progressi: 0 = questa, 1 = la scorsa…
+  progBlock: null, // bimestre mostrato nel bilancio: id del blocco (programma|prima data)
   recentTotal: 0,
   recentAt: 0,
   bootStale: false, // da rileggere dal foglio appena la coda è vuota (modifiche dallo storico, ricarica rimandata)
@@ -378,13 +389,26 @@ function snapshotLast(list) {
   return out;
 }
 
+/** Copia dei record presa all'inizio: a fine allenamento dice quali hai battuto. */
+function snapshotRec(list) {
+  const out = {};
+  list.forEach(x => {
+    const k = vk(x.nome, x.mono);
+    const r = (boot().record || {})[k];
+    if (r && (!state.cur || (r.sessione !== state.cur.id && r.maxSessione !== state.cur.id))) out[k] = r;
+  });
+  return out;
+}
+
 function startSession(giorno) {
   const programma = activeProgram();
   state.cur = {
     id: uid(), data: todayStr(), programma, giorno, inizio: '', lastAt: Date.now(),
-    swaps: {}, extra: [], extraRows: {}, drafts: {}, ultime: {},
+    swaps: {}, extra: [], extraRows: {}, drafts: {}, ultime: {}, record: {},
   };
-  state.cur.ultime = snapshotLast(planOf(programma, giorno).map(p => ({ nome: p.esercizio, mono: p.mono })));
+  const list = planOf(programma, giorno).map(p => ({ nome: p.esercizio, mono: p.mono }));
+  state.cur.ultime = snapshotLast(list);
+  state.cur.record = snapshotRec(list.flatMap(x => [{ nome: x.nome, mono: false }, { nome: x.nome, mono: true }]));
   saveCur();
 }
 
@@ -393,8 +417,10 @@ function endSession(quiet = false) {
   const cur = state.cur;
   if (!cur) return;
   const n = curSets().length;
+  let riep = null;
   if (n) {
     const fine = quiet ? '' : nowTime(); // chiuso da solo il giorno dopo: l'ora di fine non la conosco
+    if (!quiet) riep = buildSummary(cur, curSets(), fine); // prima di aggiornare ultime volte e storico
     queue({ type: 'session', session: { id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine } });
     // aggiorno subito l'ultima volta del giorno e degli esercizi, senza aspettare il foglio
     const b = boot();
@@ -417,7 +443,9 @@ function endSession(quiet = false) {
   state.cur = null;
   saveCur();
   stopTimer();
-  if (!quiet) toast(n ? `Allenamento salvato: ${n} serie` : 'Allenamento chiuso');
+  state.stats = state.stats ? { ...state.stats, at: 0 } : null; // i Progressi si rileggono con le serie nuove
+  if (riep) openSummary(riep);
+  else if (!quiet) { closeSheet(); toast('Allenamento chiuso'); }
   render();
   flush();
 }
@@ -723,11 +751,12 @@ function exCard(s) {
       ${s.extra ? '<div class="ex-sub">aggiunto per oggi</div>' : ''}
       <div class="ex-meta">${esc(meta)}</div>
       <div class="ex-last">${lastTxt}${prog ? ` <span class="prog-hint">prova ${fmtN(prog)} kg</span>` : ''}</div>
+      ${ex && ex.note ? `<div class="ex-note">${esc(ex.note)}</div>` : ''}
       ${p.note ? `<div class="ex-note">${esc(p.note)}</div>` : ''}
     </div>
     <div class="set-head"><span>Serie</span><span>Carico (kg)</span><span>Rip</span><span></span></div>
     <div class="sets">${rows.map(setRow).join('')}</div>
-    <div class="ex-foot"><button class="mini" data-act="addset">+ Serie</button></div>
+    <div class="ex-foot"><button class="mini" data-act="addset">+ Serie</button>${barOf(s.nome) !== null ? `<button class="plates-btn" data-act="plates">${platesLine(s, rows)}</button>` : ''}</div>
   </div>`;
 }
 
@@ -746,7 +775,7 @@ function chooseDay(g) {
       title: 'Allenamento in corso',
       text: `Hai già registrato ${curSets().length} serie di <b>${esc(cur.giorno)}</b>. Vuoi terminarlo e iniziare <b>${esc(g)}</b>?`,
       ok: 'Termina e cambia',
-      onOk: () => { closeSheet(); endSession(); startSession(g); render(); },
+      onOk: () => { endSession(); startSession(g); render(); }, // il riepilogo prende il posto della conferma
     });
     return;
   }
@@ -762,6 +791,9 @@ function bindWorkout() {
     const rows = rowsOf(s);
     $('[data-act="swap"]', card).onclick = () => openExercisePicker(s);
     $('[data-act="hist"]', card).onclick = () => openExerciseHistory(s.nome, s.mono);
+    const pb = $('[data-act="plates"]', card);
+    if (pb) pb.onclick = () => openPlates(s);
+    const refreshPlates = () => { if (pb) pb.innerHTML = platesLine(s, rowsOf(s)); };
     $('[data-act="addset"]', card).onclick = () => {
       state.cur.extraRows[s.slot] = (state.cur.extraRows[s.slot] || 0) + 1;
       saveCur();
@@ -785,6 +817,7 @@ function bindWorkout() {
             input.value = f === 'carico' ? fmtN(v) : String(Math.round(v));
             setField(s, row, { [f]: f === 'carico' ? v : Math.round(v) });
             if (row.done) markPending(el, row);
+            if (f === 'carico') refreshPlates();
           };
         });
         // toccando il campo il valore si seleziona, così scrivendo lo sostituisci
@@ -795,6 +828,7 @@ function bindWorkout() {
           input.value = f === 'carico' ? fmtN(v) : String(v);
           setField(s, row, { [f]: v });
           if (row.done) markPending(el, row);
+          if (f === 'carico') refreshPlates();
         });
       });
     });
@@ -806,7 +840,7 @@ function bindWorkout() {
       title: 'Termina allenamento',
       text: `${curSets().length} serie registrate di <b>${esc(state.cur.giorno)}</b>. Salvo l'ora di fine e torno alla scelta del giorno.`,
       cancel: 'Continua', ok: 'Termina',
-      onOk: () => { closeSheet(); endSession(); },
+      onOk: () => endSession(), // il riepilogo prende il posto della conferma
     });
   };
 }
@@ -1022,6 +1056,8 @@ function pickExercise(s, nome) {
   const cur = state.cur;
   // l'ultima volta di entrambe le varianti: per oggi vale quella predefinita dell'esercizio
   Object.assign(cur.ultime, snapshotLast([{ nome, mono: false }, { nome, mono: true }].filter(x => !cur.ultime[vk(x.nome, x.mono)])));
+  cur.record = cur.record || {};
+  Object.assign(cur.record, snapshotRec([{ nome, mono: false }, { nome, mono: true }].filter(x => !cur.record[vk(x.nome, x.mono)])));
   if (s) {
     if (s.extra) cur.extra[Number(s.slot.slice(1))] = nome;
     else if (s.orig && norm(nome) === norm(s.orig)) delete cur.swaps[s.slot];
@@ -1051,11 +1087,17 @@ function openProgramPicker() {
 }
 
 function setActiveProgram(c) {
-  if (c === activeProgram()) return;
+  const prima = activeProgram();
+  if (c === prima) return;
   state.boot.impostazioni.programmaAttivo = c;
   saveBoot();
   queue({ type: 'settings', patch: { programmaAttivo: c } });
-  toast('Programma attivo: ' + c);
+  // cambio di bimestre: propongo il bilancio di quello appena chiuso
+  if (prima && boot().giorniUltimi[prima] && Object.keys(boot().giorniUltimi[prima]).length) {
+    toast('Programma attivo: ' + c, { label: 'Bilancio di ' + prima, fn: () => openBilancio(prima) });
+  } else {
+    toast('Programma attivo: ' + c);
+  }
   render();
   flush();
 }
@@ -1613,6 +1655,7 @@ function tipoLabel(t) { return (TIPI.find(x => x[0] === t) || TIPI[0])[1]; }
 function renderHistory() {
   $$('#histSeg button').forEach(b => b.classList.toggle('on', b.dataset.t === state.histTab));
   if (state.histTab === 'ex') { renderHistExercises(); return; }
+  if (state.histTab === 'prog') { renderProgress(); return; }
   drawSessions();
   if (Date.now() - (state.recentAt || 0) > 30000) refreshSessions();
 }
@@ -1647,7 +1690,7 @@ async function refreshSessions(offset = 0) {
     store.set('recent', state.recent);
   } catch { /* resta la copia sul telefono */ }
   recentLoading = false;
-  if (state.view === 'history' && state.histTab !== 'ex') drawSessions();
+  if (state.view === 'history' && state.histTab === 'sess') drawSessions();
 }
 
 function renderHistExercises() {
@@ -1998,6 +2041,452 @@ function drawChart(el, pts, color, rec) {
   svg.addEventListener('pointerleave', () => { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); });
 }
 
+/* ------------------------------------------------------------------ */
+/* Riepilogo di fine allenamento                                       */
+/* ------------------------------------------------------------------ */
+
+/** Serie migliore per 1RM stimato (riscaldamento escluso): { e1rm, carico, rip } o null. */
+function topOf(serie) {
+  let top = null;
+  serie.filter(x => x.tipo !== 'riscaldamento').forEach(x => {
+    const e = e1rm(x.carico, x.rip);
+    if (e > 0 && (!top || e > top.e1rm)) top = { e1rm: e, carico: x.carico, rip: x.rip };
+  });
+  return top;
+}
+/** Carico più alto (a parità, più ripetizioni), riscaldamento escluso. */
+function maxOf(serie) {
+  let m = null;
+  serie.filter(x => x.tipo !== 'riscaldamento' && x.carico > 0 && x.rip > 0).forEach(x => {
+    if (!m || x.carico > m.carico || (x.carico === m.carico && x.rip > m.rip)) m = { carico: x.carico, rip: x.rip };
+  });
+  return m;
+}
+/** Minuti tra due ore "HH:mm" (oltre la mezzanotte conta il giorno dopo); null se manca un'ora. */
+function minuti(inizio, fine) {
+  const t = s => { const m = /^(\d{1,2}):(\d{2})$/.exec(s || ''); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+  const a = t(inizio), b = t(fine);
+  if (a === null || b === null) return null;
+  return b >= a ? b - a : b + 1440 - a;
+}
+function fmtDur(min) {
+  if (min === null || min === undefined) return '–';
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${pad(min % 60)}`;
+}
+/** Differenza colorata: verde se sale, rosso se scende. pct = in percentuale sul valore di prima. */
+function deltaHtml(ora, prima, { unit = '', pct = false, soglia = 0, neutro = false } = {}) {
+  if (ora === null || ora === undefined || prima === null || prima === undefined) return '';
+  const d = rq(ora - prima);
+  if (Math.abs(d) <= soglia) return '<span class="dl same">=</span>';
+  const v = pct ? (prima ? Math.round(d / prima * 100) : 0) : d;
+  if (pct && !v) return '<span class="dl same">=</span>';
+  return `<span class="dl ${neutro ? 'same' : d > 0 ? 'up' : 'down'}">${d > 0 ? '▲ +' : '▼ −'}${fmtN(Math.abs(v))}${pct ? '%' : unit}</span>`;
+}
+
+/** I numeri del riepilogo, presi prima che l'allenamento diventi "l'ultima volta". */
+function buildSummary(cur, sets, fine) {
+  const gruppi = [];
+  [...sets].sort((a, b) => (a.ordine || 0) - (b.ordine || 0) || a.n - b.n).forEach(s => {
+    const k = vk(s.esercizio, s.mono);
+    let g = gruppi.find(x => x.k === k);
+    if (!g) { g = { k, nome: s.esercizio, mono: Boolean(s.mono), serie: [] }; gruppi.push(g); }
+    g.serie.push(s);
+  });
+  const recOf = k => {
+    if (cur.record && cur.record[k]) return cur.record[k];
+    const r = (boot().record || {})[k];
+    return r && r.sessione !== cur.id && r.maxSessione !== cur.id ? r : null;
+  };
+  const esercizi = gruppi.map(g => {
+    const top = topOf(g.serie), max = maxOf(g.serie);
+    let last = cur.ultime[g.k] || boot().ultime[g.k];
+    if (last && last.sessione === cur.id) last = null;
+    const rec = recOf(g.k);
+    const records = [];
+    if (rec && top && top.e1rm > rec.e1rm) records.push({ cosa: '1RM stimato', nuovo: top.e1rm, prima: rec.e1rm, come: `${fmtN(top.carico)} × ${top.rip}` });
+    if (rec && max && max.carico > rec.maxCarico) records.push({ cosa: 'Carico massimo', nuovo: max.carico, prima: rec.maxCarico, come: `× ${max.rip}` });
+    return { nome: g.nome, mono: g.mono, top, lastTop: last ? topOf(last.serie) : null, partenza: Boolean(last && last.partenza), records, txt: setsTxt(g.serie) };
+  });
+  const prev = (state.recent || [])
+    .filter(s => s.id !== cur.id && s.giorno === cur.giorno && s.programma === cur.programma && s.data <= cur.data)
+    .sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : (a.inizio || '') < (b.inizio || '') ? 1 : -1))[0];
+  return {
+    giorno: cur.giorno, programma: cur.programma, data: cur.data, inizio: cur.inizio, fine,
+    durata: minuti(cur.inizio, fine), ...sessionSummary(sets), esercizi,
+    prev: prev ? { data: prev.data, serie: prev.serie, volume: prev.volume, durata: minuti(prev.inizio, prev.fine) } : null,
+  };
+}
+
+function openSummary(r) {
+  const p = r.prev;
+  const nRec = r.esercizi.reduce((t, e) => t + (e.records.length ? 1 : 0), 0);
+  const recs = r.esercizi.filter(e => e.records.length);
+  const exRow = e => {
+    const right = !e.top ? '<span class="dl same">–</span>'
+      : !e.lastTop ? '<span class="dl same">prima volta</span>'
+        : deltaHtml(e.top.e1rm, e.lastTop.e1rm, { unit: ' kg', soglia: 0.05 });
+    return `<div class="sum-row"><span class="nm"><b>${esc(e.nome)}</b>${e.mono ? ' <span class="tag-mono">Mono</span>' : ''}
+      <small>${esc(e.txt)}${e.top ? ` · 1RM ${fmtN(e.top.e1rm)}` : ''}${e.lastTop ? ` (${e.partenza ? 'partenza' : 'prima'} ${fmtN(e.lastTop.e1rm)})` : ''}</small></span>${right}</div>`;
+  };
+  openSheet(`
+    <h2>Allenamento finito</h2>
+    <p class="sheet-sub">${esc(r.giorno)} · programma ${esc(r.programma)}${r.inizio ? ` · ${esc(r.inizio)}–${esc(r.fine)}` : ''}</p>
+    <div class="stats sum-stats">
+      <div class="stat"><small>Durata</small><b>${fmtDur(r.durata)}</b><span>${p ? deltaHtml(r.durata, p.durata, { unit: ' min', neutro: true }) : ''}</span></div>
+      <div class="stat"><small>Serie</small><b>${r.serie}</b><span>${p ? deltaHtml(r.serie, p.serie) : ''}</span></div>
+      <div class="stat"><small>Volume</small><b>${fmtN(r.volume)} kg</b><span>${p ? deltaHtml(r.volume, p.volume, { pct: true }) : ''}</span></div>
+      <div class="stat"><small>Record battuti</small><b>${nRec}</b><span>${r.esercizi.length} ${r.esercizi.length === 1 ? 'esercizio' : 'esercizi'}</span></div>
+    </div>
+    <p class="muted small">${p ? `Le frecce confrontano con ${esc(r.giorno)} di ${esc(prettyDate(p.data).toLowerCase())}.` : `Prima volta di ${esc(r.giorno)} dal 30/11: dalla prossima vedi il confronto.`}</p>
+    ${recs.length ? `<div class="sec-label">Nuovi record</div><div class="sum-list">${recs.map(e => e.records.map(x => `<div class="sum-row rec">
+      <span class="nm"><b>${esc(e.nome)}</b>${e.mono ? ' <span class="tag-mono">Mono</span>' : ''}<small>${esc(x.cosa)} · ${esc(x.come)} · prima ${fmtN(x.prima)} kg</small></span>
+      <span class="rec-badge">${fmtN(x.nuovo)} kg</span></div>`).join('')).join('')}</div>` : ''}
+    <div class="sec-label">Rispetto all'ultima volta · 1RM stimato</div>
+    <div class="sum-list">${r.esercizi.map(exRow).join('')}</div>
+    <div class="sp lg"></div>
+    <button class="btn" id="sumOk">Fatto</button>`, body => {
+    $('#sumOk', body).onclick = () => closeSheet();
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Dischi per il bilanciere                                            */
+/* ------------------------------------------------------------------ */
+
+/** Peso del bilanciere per un esercizio (quello scelto da te, o quello dell'attrezzo); null = non è col bilanciere. */
+function barDef(nome) { const ex = exOf(nome); const d = ex ? BARRA_DEF[norm(ex.attrezzo)] : undefined; return d === undefined ? null : d; }
+function barOf(nome) {
+  const def = barDef(nome);
+  if (def === null) return null;
+  const own = state.dischi.barre[norm(nome)];
+  return own !== undefined ? own : def;
+}
+function saveDischi() { store.set('dischi', state.dischi); }
+/** Dischi per lato, dal più pesante: { lato, dischi, resto, sotto }. */
+function platesFor(carico, bar) {
+  const lato = rq((carico - bar) / 2);
+  if (lato < 0) return { lato, dischi: [], resto: 0, sotto: true };
+  let r = lato;
+  const out = [];
+  [...state.dischi.dischi].sort((a, b) => b - a).forEach(d => { while (r >= d - 1e-9) { out.push(d); r = rq(r - d); } });
+  return { lato, dischi: out, resto: rq(r), sotto: false };
+}
+function platesTxt(p) {
+  if (p.sotto) return 'meno del bilanciere';
+  if (!p.dischi.length && !p.resto) return 'solo bilanciere';
+  return (p.dischi.map(fmtN).join(' + ') || '–') + (p.resto ? ` (manca ${fmtN(p.resto)})` : '');
+}
+/** La riga che conta per i dischi: la prossima da fare, o l'ultima se le hai fatte tutte. */
+function nextRow(rows) { return rows.find(r => !r.done) || rows[rows.length - 1] || null; }
+function platesLine(s, rows) {
+  const r = nextRow(rows);
+  if (!r) return '';
+  return `<span>Dischi per lato</span><b>${esc(platesTxt(platesFor(r.set.carico, barOf(s.nome))))}</b>`;
+}
+
+function openPlates(s) {
+  const k = norm(s.nome);
+  const def = barDef(s.nome);
+  const ex = exOf(s.nome);
+  openSheet(`<h2>Dischi · ${esc(s.nome)}</h2><div id="plBox"></div>
+    <label class="field">Peso del bilanciere (kg)
+      <input id="plBar" type="text" inputmode="decimal" autocomplete="off" value="${fmtN(barOf(s.nome))}">
+    </label>
+    <p class="muted small pl-note">Vale per questo esercizio (${esc(ex ? ex.attrezzo : '')}: ${fmtN(def)} kg di base).</p>
+    <div class="field">Dischi che hai in palestra
+      <div class="chips wrap" id="plSet">${DISCHI_TUTTI.map(d => `<button class="chip${state.dischi.dischi.includes(d) ? ' on' : ''}" data-d="${d}">${fmtN(d)}</button>`).join('')}</div>
+    </div>`, body => {
+    const draw = () => {
+      const row = nextRow(rowsOf(s));
+      const carico = row ? row.set.carico : 0;
+      const bar = barOf(s.nome);
+      const p = platesFor(carico, bar);
+      const h = d => Math.round(34 + d * 3.4);
+      $('#plBox', body).innerHTML = `<p class="sheet-sub">${row ? `Serie ${row.n}${row.done ? ' (fatta)' : ''}: ` : ''}${fmtN(carico)} kg in tutto, bilanciere ${fmtN(bar)} kg</p>
+        <div class="pl-vis" aria-hidden="true"><i class="pl-sleeve"></i>${p.dischi.map(d => `<span class="pl" style="height:${h(d)}px"><em>${fmtN(d)}</em></span>`).join('')}<i class="pl-end"></i></div>
+        <p class="pl-txt">Per lato: <b>${esc(platesTxt(p))}</b>${!p.sotto && p.lato ? ` <span class="muted">= ${fmtN(p.lato)} kg</span>` : ''}</p>`;
+    };
+    draw();
+    const inp = $('#plBar', body);
+    selectOnFocus(inp);
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') inp.blur(); });
+    inp.addEventListener('change', () => {
+      const v = Math.max(0, rq(numIn(inp.value)));
+      inp.value = fmtN(v);
+      if (v === def) delete state.dischi.barre[k]; else state.dischi.barre[k] = v;
+      saveDischi();
+      draw();
+    });
+    $$('#plSet .chip', body).forEach(c => {
+      c.onclick = () => {
+        const d = Number(c.dataset.d);
+        const on = !state.dischi.dischi.includes(d);
+        state.dischi.dischi = on ? [...state.dischi.dischi, d] : state.dischi.dischi.filter(x => x !== d);
+        c.classList.toggle('on', on);
+        saveDischi();
+        draw();
+      };
+    });
+    return () => setTimeout(render, 0);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Progressi: serie a settimana e bilancio del bimestre                */
+/* ------------------------------------------------------------------ */
+
+let statsLoading = false;
+async function loadStats(force = false) {
+  if (statsLoading || !configured() || !navigator.onLine) return;
+  if (!force && state.stats && Date.now() - (state.stats.at || 0) < STATS_MAX_AGE) return;
+  statsLoading = true;
+  const d = new Date();
+  d.setDate(d.getDate() - STATS_SETTIMANE * 7);
+  try {
+    const r = await api('stats', { dal: dateStr(d) });
+    state.stats = { at: Date.now(), dal: r.dal, serie: r.serie || [], sessioni: r.sessioni || [] };
+    state.statsError = '';
+    store.set('stats', state.stats);
+  } catch (err) {
+    state.statsError = /sconosciuta/i.test(err.message)
+      ? 'Per i Progressi serve la nuova versione dello script (Gestisci deployment, Nuova versione).' : err.message;
+  }
+  statsLoading = false;
+  if (state.view === 'history' && state.histTab === 'prog') drawProgress();
+}
+
+/** Serie dei Progressi: quelle del foglio con le modifiche in coda, più quelle non ancora arrivate. */
+function statsSets() {
+  const base = (state.stats ? state.stats.serie : []).map(a => ({
+    id: a[0], data: a[1], sessione: a[2], esercizio: a[3], carico: Number(a[4]) || 0, rip: Number(a[5]) || 0, tipo: a[6] || 'normale', mono: Boolean(a[7]),
+  }));
+  const all = applyPending(base);
+  const ids = new Set(all.map(x => x.id));
+  const aggiungi = x => { if (x && x.id && !ids.has(x.id)) { all.push({ ...x }); ids.add(x.id); } };
+  state.outbox.forEach(o => { if (o.type === 'add') aggiungi(o.set); });
+  curSets().forEach(aggiungi);
+  const via = new Set(state.outbox.filter(o => o.type === 'deleteSession').map(o => o.id));
+  return all.filter(x => !via.has(x.sessione));
+}
+function statsSessions() {
+  const out = [...(state.stats ? state.stats.sessioni : [])];
+  const ids = new Set(out.map(s => s.id));
+  const dal = state.stats ? state.stats.dal : '';
+  (state.recent || []).forEach(s => { if (!ids.has(s.id) && s.data >= dal) { out.push(s); ids.add(s.id); } });
+  const cur = state.cur;
+  if (cur && curSets().length && !ids.has(cur.id)) out.push({ id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine: '' });
+  const via = new Set(state.outbox.filter(o => o.type === 'deleteSession').map(o => o.id));
+  return out.filter(s => !via.has(s.id));
+}
+
+function mondayOf(s) { const d = parseDate(s); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return dateStr(d); }
+function addDays(s, n) { const d = parseDate(s); d.setDate(d.getDate() + n); return dateStr(d); }
+
+function renderProgress() {
+  if (!$('#pgBox')) $('#histBody').innerHTML = '<div id="pgBox"></div>';
+  drawProgress();
+  loadStats();
+}
+
+function drawProgress() {
+  const box = $('#pgBox');
+  if (!box) return;
+  if (!state.boot) { box.innerHTML = '<div class="card"><p class="muted">Carico i dati dal foglio…</p></div>'; return; }
+  if (!state.stats) {
+    box.innerHTML = `<div class="card"><p class="muted">${state.statsError ? esc(state.statsError)
+      : configured() && navigator.onLine ? 'Leggo le serie dal foglio…' : 'Serve la rete per leggere le serie dal foglio.'}</p>
+      ${state.statsError ? '<button class="btn ghost" id="pgRetry">Riprova</button>' : ''}</div>`;
+    const r = $('#pgRetry', box);
+    if (r) r.onclick = () => { state.statsError = ''; drawProgress(); loadStats(true); };
+    return;
+  }
+  const sets = statsSets();
+  const sessions = statsSessions();
+  box.innerHTML = (state.statsError ? `<p class="muted small pg-err">Dati di ${esc(new Date(state.stats.at).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}: ${esc(state.statsError)}</p>` : '')
+    + weeklyHtml(sets) + bilancioHtml(sets, sessions);
+  const prev = $('#wkPrev', box), next = $('#wkNext', box);
+  if (prev) prev.onclick = () => { state.progWeek++; drawProgress(); };
+  if (next) next.onclick = () => { state.progWeek = Math.max(0, state.progWeek - 1); drawProgress(); };
+  $$('#blChips .chip', box).forEach(c => { c.onclick = () => { state.progBlock = c.dataset.b; drawProgress(); }; });
+  $$('.bl-row[data-n]', box).forEach(b => { b.onclick = () => openExerciseHistory(b.dataset.n, b.dataset.m === '1'); });
+  if (state.progScroll) {
+    state.progScroll = false;
+    const bl = $('#blCard', box);
+    if (bl) bl.scrollIntoView({ block: 'start' });
+  }
+}
+
+/** Serie a settimana per gruppo muscolare (gruppo di oggi dell'esercizio): riscaldamento escluso. */
+function weeklyHtml(sets) {
+  const oggi = mondayOf(todayStr());
+  const primo = sets.reduce((m, s) => (!m || s.data < m ? s.data : m), '');
+  const minWeek = primo ? mondayOf(primo) : oggi;
+  const maxBack = Math.max(0, Math.round((parseDate(oggi) - parseDate(minWeek)) / (7 * 86400000)));
+  state.progWeek = Math.min(state.progWeek, maxBack);
+  const lun = addDays(oggi, -7 * state.progWeek);
+  const conta = m => {
+    const out = {};
+    const fine = addDays(m, 6);
+    sets.forEach(s => {
+      if (s.tipo === 'riscaldamento' || s.data < m || s.data > fine) return;
+      const ex = exOf(s.esercizio);
+      const g = (ex && ex.gruppoMuscolare) || 'Senza gruppo';
+      out[g] = (out[g] || 0) + 1;
+    });
+    return out;
+  };
+  const c = conta(lun);
+  // media delle 4 settimane prima di questa, solo da quando ci sono dati
+  const prima = [1, 2, 3, 4].map(i => addDays(lun, -7 * i)).filter(m => m >= minWeek);
+  const medie = {};
+  if (prima.length) {
+    prima.map(conta).forEach(x => Object.entries(x).forEach(([g, n]) => { medie[g] = (medie[g] || 0) + n; }));
+    Object.keys(medie).forEach(g => { medie[g] = Math.round(medie[g] / prima.length * 10) / 10; });
+  }
+  const gruppi = (boot().gruppi || []).map(g => g.nome);
+  Object.keys(c).concat(Object.keys(medie)).forEach(g => { if (!gruppi.includes(g)) gruppi.push(g); });
+  const tot = Object.values(c).reduce((a, b) => a + b, 0);
+  const scala = Math.max(RANGE_SETT[1] + 5, ...Object.values(c), ...Object.values(medie));
+  const pc = v => (v / scala * 100).toFixed(1) + '%';
+  const fineSett = addDays(lun, 6);
+  const quando = state.progWeek === 0 ? 'questa settimana' : state.progWeek === 1 ? 'la settimana scorsa' : `${state.progWeek} settimane fa`;
+  const rows = gruppi.map(g => {
+    const n = c[g] || 0, m = medie[g];
+    const inBand = n >= RANGE_SETT[0] && n <= RANGE_SETT[1];
+    return `<div class="mg"><span class="mg-n">${esc(g)}</span>
+      <span class="mg-bar"><i class="band" style="left:${pc(RANGE_SETT[0])};width:${pc(RANGE_SETT[1] - RANGE_SETT[0])}"></i>
+        ${n ? `<i class="fill" style="width:${pc(n)}"></i>` : ''}${m !== undefined ? `<i class="avg" style="left:${pc(m)}" title="media ${fmtN(m)}"></i>` : ''}</span>
+      <span class="mg-v${inBand ? ' ok' : n ? '' : ' zero'}">${n}</span></div>`;
+  }).join('');
+  return `<div class="card pg-card">
+    <h2>Serie a settimana per muscolo</h2>
+    <div class="wk-nav">
+      <button class="qb" id="wkPrev" ${state.progWeek >= maxBack ? 'disabled' : ''} aria-label="Settimana prima">‹</button>
+      <div><b>${esc(shortDay(lun))} – ${esc(shortDay(fineSett))}</b><small>${esc(quando)} · ${tot} serie</small></div>
+      <button class="qb" id="wkNext" ${state.progWeek === 0 ? 'disabled' : ''} aria-label="Settimana dopo">›</button>
+    </div>
+    <div class="mg-list">${rows}</div>
+    <p class="muted small">Fascia verde: ${RANGE_SETT[0]}–${RANGE_SETT[1]} serie a settimana. Contano le serie normali e i drop set, non il riscaldamento.${prima.length ? ` La lineetta è la media delle ${prima.length === 1 ? 'settimana' : prima.length + ' settimane'} prima.` : ''}</p>
+  </div>`;
+}
+
+/** Blocchi di allenamenti consecutivi con lo stesso programma (un bimestre), dal più recente. */
+function blocchi(sessions) {
+  const ord = sessions.filter(s => s.programma && s.data)
+    .sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : (a.inizio || '') < (b.inizio || '') ? -1 : 1));
+  const out = [];
+  ord.forEach(s => {
+    const last = out[out.length - 1];
+    if (last && last.programma === s.programma) { last.al = s.data; last.ids.push(s.id); last.giorni[s.id] = s.giorno; }
+    else out.push({ id: s.programma + '|' + s.data, programma: s.programma, dal: s.data, al: s.data, ids: [s.id], giorni: { [s.id]: s.giorno } });
+  });
+  if (out.length) out[out.length - 1].inCorso = out[out.length - 1].programma === activeProgram();
+  if (out.length && state.stats) out[0].forseTagliato = (parseDate(out[0].dal) - parseDate(state.stats.dal)) < 14 * 86400000;
+  return out.reverse();
+}
+
+function openBilancio(programma) {
+  state.histTab = 'prog';
+  store.set('histTab', 'prog');
+  state.progBlockProg = programma;
+  state.progScroll = true;
+  $('#histBody').innerHTML = '';
+  closeSheet();
+  switchView('history');
+}
+
+/** Bilancio di un bimestre: per ogni esercizio, 1RM stimato del primo e dell'ultimo allenamento. */
+function bilancioHtml(sets, sessions) {
+  const bl = blocchi(sessions);
+  if (!bl.length) return '<div class="card" id="blCard"><h2>Bilancio del bimestre</h2><p class="muted">Ancora nessun allenamento registrato.</p></div>';
+  if (state.progBlockProg) {
+    const b = bl.find(x => x.programma === state.progBlockProg);
+    if (b) state.progBlock = b.id;
+    state.progBlockProg = null;
+  }
+  const b = bl.find(x => x.id === state.progBlock) || bl[0];
+  const ids = new Set(b.ids);
+  const gruppi = {};
+  sets.forEach(s => {
+    if (!ids.has(s.sessione)) return;
+    const k = vk(s.esercizio, s.mono);
+    const g = gruppi[k] = gruppi[k] || { k, nome: s.esercizio, mono: Boolean(s.mono), sess: {} };
+    (g.sess[s.sessione] = g.sess[s.sessione] || { data: s.data, giorno: b.giorni[s.sessione] || '', serie: [] }).serie.push(s);
+  });
+  const righe = Object.values(gruppi).map(g => {
+    const ss = Object.values(g.sess).map(x => ({ ...x, top: topOf(x.serie) })).filter(x => x.top)
+      .sort((a, c) => (a.data < c.data ? -1 : a.data > c.data ? 1 : 0));
+    if (!ss.length) return null;
+    const first = ss[0], last = ss[ss.length - 1];
+    const plan = planOf(b.programma, first.giorno);
+    const i = plan.findIndex(p => norm(p.esercizio) === norm(g.nome));
+    return { ...g, n: ss.length, first, last, giorno: first.giorno, ord: i < 0 ? 999 : i, delta: ss.length > 1 ? rq(last.top.e1rm - first.top.e1rm) : null };
+  }).filter(Boolean);
+  const confrontabili = righe.filter(r => r.delta !== null);
+  const migliorati = confrontabili.filter(r => r.delta > 0).length;
+  const mediaPct = confrontabili.length
+    ? Math.round(confrontabili.reduce((t, r) => t + r.delta / r.first.top.e1rm * 100, 0) / confrontabili.length * 10) / 10 : null;
+  const giorniOrd = boot().giorni || [];
+  const perGiorno = {};
+  righe.forEach(r => { (perGiorno[r.giorno] = perGiorno[r.giorno] || []).push(r); });
+  const nomiGiorni = Object.keys(perGiorno).sort((a, c) => {
+    const ia = giorniOrd.indexOf(a), ic = giorniOrd.indexOf(c);
+    return (ia < 0 ? 99 : ia) - (ic < 0 ? 99 : ic) || a.localeCompare(c);
+  });
+  const sett = Math.max(1, Math.round((parseDate(b.al) - parseDate(b.dal)) / (7 * 86400000)) + 1);
+  const row = r => `<button class="bl-row" data-n="${esc(r.nome)}" data-m="${r.mono ? 1 : 0}">
+      <span class="nm"><b>${esc(r.nome)}</b>${r.mono ? ' <span class="tag-mono">Mono</span>' : ''}
+        <small>${r.n > 1 ? `${fmtN(r.first.top.e1rm)} → ${fmtN(r.last.top.e1rm)} kg · ${r.n} volte` : `${fmtN(r.first.top.e1rm)} kg · 1 volta`}</small></span>
+      <span class="r">${r.delta === null ? '<span class="dl same">–</span>'
+        : `${deltaHtml(r.last.top.e1rm, r.first.top.e1rm, { unit: ' kg', soglia: 0.05 })}<small>${r.delta ? (r.delta > 0 ? '+' : '−') + fmtN(Math.abs(Math.round(r.delta / r.first.top.e1rm * 1000) / 10)) + '%' : ''}</small>`}</span></button>`;
+  return `<div class="card pg-card" id="blCard">
+    <h2>Bilancio del bimestre</h2>
+    <div class="chips" id="blChips">${bl.map(x => `<button class="chip${x.id === b.id ? ' on' : ''}" data-b="${esc(x.id)}">${esc(x.programma)} · ${esc(shortDay(x.dal))}–${x.inCorso ? 'oggi' : esc(shortDay(x.al))}</button>`).join('')}</div>
+    <div class="stats bl-stats">
+      <div class="stat"><small>Programma ${esc(b.programma)}${b.inCorso ? ' · in corso' : ''}</small><b>${b.ids.length}</b><span>allenamenti in ${sett} ${sett === 1 ? 'settimana' : 'settimane'}</span></div>
+      <div class="stat"><small>Progresso 1RM stimato</small><b>${mediaPct === null ? '–' : (mediaPct > 0 ? '+' : mediaPct < 0 ? '−' : '') + fmtN(Math.abs(mediaPct)) + '%'}</b><span>${confrontabili.length ? `media · migliorati ${migliorati} su ${confrontabili.length}` : 'serve fare un esercizio almeno 2 volte'}</span></div>
+    </div>
+    ${b.forseTagliato ? `<p class="muted small">Leggo le ultime ${STATS_SETTIMANE} settimane: l'inizio di questo blocco potrebbe mancare.</p>` : ''}
+    ${nomiGiorni.map(g => `<div class="sec-label">${esc(g || 'Senza giorno')}</div><div class="bl-list">${perGiorno[g].sort((a, c) => a.ord - c.ord || a.nome.localeCompare(c.nome, 'it')).map(row).join('')}</div>`).join('')}
+    <p class="muted small">Per ogni esercizio: la serie migliore (1RM stimato) del primo e dell'ultimo allenamento del blocco. Tocca un esercizio per il suo storico.</p>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Backup del foglio                                                   */
+/* ------------------------------------------------------------------ */
+
+function drawBackup() {
+  const info = $('#backupInfo');
+  if (!info) return;
+  const b = state.boot && state.boot.impostazioni.backup;
+  if (!state.boot) { info.textContent = 'Prima collega lo script.'; return; }
+  if (!b) { info.textContent = 'Serve la nuova versione dello script: segui i passi del README (funzione installaBackup).'; return; }
+  const q = b.quando ? b.quando.split(' ') : null;
+  info.innerHTML = `${b.automatico ? 'Automatico ogni lunedì notte.' : 'Automatico non attivo: esegui <b>installaBackup</b> dall\'editor dello script.'}
+    Ultimo backup: <b>${q ? esc(prettyDate(q[0]).toLowerCase()) + (q[1] ? ' alle ' + esc(q[1]) : '') : 'mai'}</b>.
+    Le copie (le ultime 8) sono nella cartella «Backup Scheda allenamento», accanto al foglio.`;
+}
+
+async function backupNow() {
+  if (!configured()) { toast('Prima collega lo script'); return; }
+  if (!navigator.onLine) { toast('Serve la rete per fare il backup'); return; }
+  const btn = $('#backupNow');
+  btn.disabled = true;
+  btn.textContent = 'Backup in corso…';
+  try {
+    const r = await api('backup');
+    if (state.boot) { state.boot.impostazioni.backup = { quando: r.backup.quando, automatico: r.backup.automatico }; saveBoot(); }
+    toast('Backup fatto: ' + r.backup.nome);
+  } catch (err) {
+    toast(/sconosciuta/i.test(err.message) ? 'Serve la nuova versione dello script (Gestisci deployment, Nuova versione)' : 'Backup non riuscito: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Fai un backup adesso';
+    drawBackup();
+  }
+}
+
 function renderSettings() {
   if (!editing()) {
     $('#cfgUrl').value = state.cfg.url;
@@ -2006,6 +2495,7 @@ function renderSettings() {
     $('#setProg').innerHTML = b.programmi.map(p => `<option value="${esc(p.codice)}"${p.codice === activeProgram() ? ' selected' : ''}>${esc(p.codice)}${p.descrizione ? ' · ' + esc(p.descrizione) : ''}</option>`).join('');
     $('#setRec').value = String(recuperoDef());
   }
+  drawBackup();
   $('#appVersion').textContent = APP_VERSION;
 }
 
@@ -2067,7 +2557,10 @@ function bind() {
     const rec = Math.round(numIn($('#setRec').value));
     if (rec <= 0 || rec > 1800) { toast('Recupero tra 1 e 1800 secondi'); return; }
     const patch = {};
-    if (prog && prog !== activeProgram()) { patch.programmaAttivo = prog; state.boot.impostazioni.programmaAttivo = prog; }
+    if (prog && prog !== activeProgram()) {
+      if (rec === recuperoDef()) { setActiveProgram(prog); return; } // con il bilancio del bimestre appena chiuso
+      patch.programmaAttivo = prog; state.boot.impostazioni.programmaAttivo = prog;
+    }
     if (rec !== recuperoDef()) { patch.recupero = rec; state.boot.impostazioni.recupero = rec; }
     if (!Object.keys(patch).length) { toast('Niente da salvare'); return; }
     saveBoot();
@@ -2076,6 +2569,7 @@ function bind() {
     toast('Impostazioni salvate');
   };
   $('#syncNow').onclick = () => { flush(); loadBoot(true); };
+  $('#backupNow').onclick = () => backupNow();
 
   window.addEventListener('online', () => { updateSyncDot(); flush(); });
   window.addEventListener('offline', updateSyncDot);

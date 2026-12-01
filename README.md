@@ -6,7 +6,7 @@ Web app installabile (PWA) per segnare gli allenamenti in palestra dal telefono,
 - L'app legge e scrive tramite un piccolo backend Apps Script legato al foglio.
 - Funziona anche offline: le serie vanno in coda e partono appena torna la rete.
 
-Stato: **fase 4**: Allenamento, Storico con grafici e correzione delle serie, Database (esercizi e programmi), Impostazioni. Prossima fase: condensazione mensile dei dati vecchi.
+Stato: **fase 4+**: Allenamento (con riepilogo finale e calcolo dei dischi), Storico con grafici, correzione delle serie e Progressi (serie a settimana per muscolo, bilancio del bimestre), Database (esercizi e programmi), Impostazioni, backup settimanale del foglio. Prossima fase: condensazione mensile dei dati vecchi.
 
 ## Come è fatto
 
@@ -45,12 +45,18 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 - Toccando il **numero della serie** (o tenendo premuta la riga) scegli normale / drop set / riscaldamento, segni il **cedimento** (pallino rosso) e aggiungi una nota.
 - Sotto il nome: le serie dell'ultima volta (o *Partenza* se dal 30/11/2026 non l'hai ancora fatto) (`*` = cedimento) e, se le hai chiuse tutte al massimo del range, il suggerimento **prova … kg**.
 - **✎ cambia** sostituisce un esercizio solo per oggi; **+ Esercizio per oggi** ne aggiunge uno; **+ Serie** aggiunge una riga. Il programma nel foglio non cambia. Da qui puoi anche creare un esercizio nuovo: finisce nella scheda Esercizi.
-- **Termina allenamento** salva l'ora di fine. Un allenamento lasciato aperto si chiude da solo il giorno dopo, se da 4 ore non registri serie (uno a cavallo della mezzanotte non si interrompe).
+- Sotto il nome compaiono anche le **note dell'esercizio** (Database → Esercizi, per esempio la regolazione della macchina) e poi quelle della riga del programma.
+- Per gli esercizi col **bilanciere** (attrezzo *Bilanciere* o *Bilanciere EZ*) in fondo alla card c'è **Dischi per lato** della prossima serie da fare; si aggiorna mentre cambi il carico. Toccandolo vedi i dischi disegnati, cambi il peso del bilanciere di quell'esercizio (base 20 kg, EZ 10 kg; 0 se segni solo i dischi) e scegli i dischi che ci sono in palestra. Queste scelte restano sul telefono.
+- **Termina allenamento** salva l'ora di fine e apre il **riepilogo**: durata, serie, volume e record battuti (1RM stimato o carico massimo oltre il record di sempre), con le frecce rispetto all'ultima volta dello stesso giorno, e per ogni esercizio l'1RM stimato di oggi contro quello dell'ultima volta. Un allenamento lasciato aperto si chiude da solo il giorno dopo, se da 4 ore non registri serie (uno a cavallo della mezzanotte non si interrompe).
 - Nella scheda **Database**, sezione **Esercizi**: cerca per nome, filtra per gruppo muscolare, tocca un esercizio per cambiare nome, gruppo, attrezzo, passo, lateralità e note, e per vedere ultima volta e record di sempre (con lateralità svincolata, della variante scelta nel selettore; vincolata, del bilaterale). Rinominandolo, il nome cambia anche nei programmi e nelle serie già registrate. Un esercizio si elimina solo se non è in nessun programma.
 - Sezione **Programmi**: ogni programma con i suoi giorni. Toccando un giorno vedi i suoi esercizi: tocca un esercizio per serie, drop set, range, recupero, note, per sostituirlo, spostarlo in un altro giorno o toglierlo; tienilo premuto e trascinalo per cambiare l'ordine. **✎ modifica** cambia descrizione, rende attivo o elimina il programma (non quello attivo); **+ Programma** ne crea uno nuovo, vuoto o copiato da un altro.
 - **Bilaterale | Monolaterale** c'è solo per gli esercizi con lateralità *svincolata* e vale per la riga del programma: lo stesso esercizio può essere a un braccio/gamba in un giorno e a due in un altro (si cambia solo nell'editor della riga del programma; sulla card dell'allenamento si vede ma non si tocca). Aggiunto a un giorno o per oggi parte dalla variante che hai fatto l'ultima volta. Le serie lo ricordano (Log, colonna N), così ultima volta, suggerimento di carico e storico non mescolano le due varianti.
 - Scheda **Storico**, sezione **Allenamenti**: tocca un allenamento per vederne le serie divise per esercizio. Tocca una serie per correggere carico, ripetizioni, tipo, cedimento e note, o per eliminarla (con Annulla). In fondo, **Elimina allenamento** cancella la sessione e tutte le sue serie dal foglio. L'allenamento in corso si modifica solo dalla schermata Allenamento.
 - **Storico di un esercizio** (da *Storico* nel dettaglio, dalla sezione **Esercizi**, o toccando il nome di un esercizio durante l'allenamento): record di 1RM stimato e carico massimo, grafico dell'1RM stimato per allenamento (tocca il grafico per i valori) ed elenco delle sessioni. Se l'hai fatto sia a due sia a un braccio/gamba, il selettore Bilaterale | Monolaterale mostra le due varianti separate. 1RM stimato = carico × (1 + ripetizioni / 30), senza le serie di riscaldamento.
+- Scheda **Storico**, sezione **Progressi**:
+  - **Serie a settimana per muscolo**: per ogni gruppo muscolare le serie della settimana (lunedì–domenica; normali e drop set, senza riscaldamento), con la fascia di riferimento 10–20 in verde e una lineetta per la media delle 4 settimane prima. Con ‹ › cambi settimana. Il gruppo è quello attuale dell'esercizio nella scheda Esercizi.
+  - **Bilancio del bimestre**: gli allenamenti di fila con lo stesso programma formano un blocco. Per ogni esercizio del blocco, la serie migliore (1RM stimato) del primo e dell'ultimo allenamento, divisi per giorno, con la media dei progressi. Quando cambi programma attivo, l'avviso propone **Bilancio di …** di quello appena chiuso. Legge le ultime 26 settimane.
+- **Backup**: ogni lunedì notte lo script copia il foglio nella cartella *Backup Scheda allenamento*, accanto al foglio, e tiene le ultime 8 copie (le più vecchie vanno nel cestino di Drive). In Impostazioni vedi l'ultimo backup e puoi farne uno subito.
 - Il pallino in alto a destra: verde = sincronizzato, arancio = modifiche in coda, rosso = offline. Senza rete le serie restano sul telefono e partono da sole appena torna; una serie non ancora arrivata al foglio ha un puntino arancio accanto al numero.
 - Gli aggiornamenti dell'app arrivano da soli alla prima apertura con la rete; la versione è in fondo alle Impostazioni.
 
@@ -60,11 +66,12 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 2. Sostituisci tutto il contenuto di `Codice.gs` con quello di [`apps-script/Code.gs`](apps-script/Code.gs) (deve esserci una sola copia del codice nel progetto).
 3. Nelle **Impostazioni progetto** (icona ingranaggio) imposta il fuso orario *Europe/Rome*, oppure spunta "Mostra file manifest appsscript.json" e incolla [`apps-script/appsscript.json`](apps-script/appsscript.json).
 4. Torna all'editor, scegli la funzione **`setup`** in alto e premi **Esegui**. Autorizza l'accesso al foglio. Nel log compare `TOKEN: ...`: copialo e tienilo per l'app.
-5. (Facoltativo) Esegui **`test`**: il log mostra programma attivo, numero di esercizi e giorni.
-6. **Esegui il deployment → Nuovo deployment** → tipo **Applicazione web**:
+5. Scegli la funzione **`installaBackup`** e premi **Esegui**: chiede il permesso di usare Drive (per le copie) e i trigger, attiva il backup del lunedì notte e fa subito il primo.
+6. (Facoltativo) Esegui **`test`**: il log mostra programma attivo, numero di esercizi e giorni.
+7. **Esegui il deployment → Nuovo deployment** → tipo **Applicazione web**:
    - Esegui come: **Me**
    - Chi ha accesso: **Chiunque**
-7. Copia l'**URL dell'applicazione web** (finisce con `/exec`).
+8. Copia l'**URL dell'applicazione web** (finisce con `/exec`).
 
 "Chiunque" serve perché il telefono possa chiamare lo script senza login Google; senza il token però lo script risponde solo con un errore.
 
@@ -79,7 +86,7 @@ Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così i
 | Azione | Parametri | Cosa fa |
 |---|---|---|
 | `ping` | | Verifica URL e token |
-| `bootstrap` | | Impostazioni, programmi, giorni, gruppi, attrezzi, esercizi, programma completo, **le serie dell'ultima volta per ogni esercizio** (cercate anche nell'Archivio), ultima data di ogni giorno per programma, ultime 5 sessioni |
+| `bootstrap` | | Impostazioni (con l'ultimo backup), programmi, giorni, gruppi, attrezzi, esercizi, programma completo, **le serie dell'ultima volta per ogni esercizio** (cercate anche nell'Archivio), i **record di sempre** di ogni esercizio (1RM stimato e carico massimo, bilaterale e monolaterale separati), ultima data di ogni giorno per programma, ultime 5 sessioni |
 | `addSets` | `sets: [{ id, sessione, data, ora, giorno, programma, esercizio, n, carico, rip, tipo, cedimento, note, ordine, mono }]` | Registra le serie. Idempotente sull'`id` (un ritentativo non crea doppioni); crea la sessione in Sessioni se manca |
 | `updateSet` | `id` + campi da cambiare | Modifica una serie, anche archiviata |
 | `deleteSet` | `id` | Elimina una serie (`false` se non c'era più) |
@@ -88,6 +95,8 @@ Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così i
 | `session` | `id` | Una sessione con le sue serie |
 | `sessions` | `limit`, `offset` | Elenco delle sessioni dalla più recente, con serie, esercizi e volume |
 | `history` | `esercizio`, `limit`, `mono?` | Le sessioni di un esercizio, dalla più recente, con le loro serie (record e 1RM stimato li calcola l'app). Con `mono` solo le serie a un braccio/gamba (`true`) o a due (`false`) |
+| `stats` | `dal?` (yyyy-MM-dd, di default 26 settimane fa) | Tutte le serie (compatte: id, data, sessione, esercizio, carico, rip, tipo, mono) e le sessioni da quella data, da Log e Archivio: servono ai Progressi |
+| `backup` | | Copia subito il foglio nella cartella dei backup (vedi `installaBackup`) |
 | `saveExercise` | `vecchioNome?`, `esercizio: { nome, gruppo, attrezzo, passo, monoBi, note, nuovo }` | Crea o modifica un esercizio. Rinominandolo, il nome cambia anche in Programma, Log e Archivio |
 | `deleteExercise` | `nome` | Elimina un esercizio dal database (rifiuta se è ancora in un programma; le serie registrate restano) |
 | `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note, mono }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo. Con la sola `descrizione` cambia la descrizione |

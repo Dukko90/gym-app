@@ -28,7 +28,7 @@
 
     <!-- STORICO -->
     <section class="view" id="view-history" hidden>
-      <div class="seg" id="histSeg"><button data-t="sess" class="on">Allenamenti</button><button data-t="ex">Esercizi</button></div>
+      <div class="seg" id="histSeg"><button data-t="sess" class="on">Allenamenti</button><button data-t="ex">Esercizi</button><button data-t="prog">Progressi</button></div>
       <div id="histBody"></div>
     </section>
 
@@ -67,6 +67,11 @@
         </label>
         <p class="muted small">Il recupero di ogni esercizio, se c'è, si imposta in Database → Programmi; qui c'è quello usato per tutti gli altri.</p>
         <button class="btn" id="setSave">Salva</button>
+      </div>
+      <div class="card">
+        <h2>Backup del foglio</h2>
+        <p class="muted" id="backupInfo"></p>
+        <button class="btn ghost" id="backupNow">Fai un backup adesso</button>
       </div>
       <div class="card">
         <h2>Sincronizzazione</h2>
