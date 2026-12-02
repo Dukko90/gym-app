@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-01.5';
+const APP_VERSION = '2026-12-02.1';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -139,6 +139,14 @@ function activeProgram() { return boot().impostazioni.programmaAttivo || (boot()
 function recuperoDef() { return Number(boot().impostazioni.recupero) || RECUPERO_DEF; }
 function exOf(nome) { return boot().esercizi.find(e => norm(e.nome) === norm(nome)) || null; }
 function passoOf(nome) { const e = exOf(nome); return (e && e.passo) || PASSO_DEF; }
+/** Esercizio a corpo libero (attrezzo "Corpo libero"): il peso sollevato è il peso corporeo più il carico in più. */
+function isCL(nome) { const e = exOf(nome); return Boolean(e && norm(e.attrezzo) === 'corpo libero'); }
+/** Peso corporeo attuale: l'ultima pesata di Turboanalisi, letta dallo script ({ kg, data } o { errore }). */
+function pesoCorporeo() { const p = boot().pesoCorporeo; return p && p.kg > 0 ? p.kg : null; }
+/** Peso sollevato da una serie: il carico più il peso corporeo, se registrato (corpo libero). */
+function tot(x) { return rq((Number(x.carico) || 0) + (Number(x.pc) || 0)); }
+/** Peso corporeo di una riga dell'allenamento: quello registrato, o per le serie da fare quello attuale. */
+function pcOf(s, set) { return set.pc > 0 ? set.pc : isCL(s.nome) ? pesoCorporeo() : null; }
 /** Esercizio che si fa sia a due lati sia a uno: solo lui ha il selettore Bilaterale | Monolaterale. */
 function monoBi(nome) { const e = exOf(nome); return Boolean(e && e.monoBi); }
 /** Variante con cui parte quando lo aggiungi a un giorno o per oggi: l'ultima che hai fatto, altrimenti bilaterale. */
@@ -542,6 +550,8 @@ function logSet(s, row) {
     esercizio: s.nome, n: row.n, carico: rq(row.set.carico), rip: Math.round(row.set.rip),
     tipo: row.set.tipo, cedimento: row.set.cedimento, note: row.set.note || '', ordine: s.ordine, mono: Boolean(s.mono),
   };
+  const pc = isCL(s.nome) ? pesoCorporeo() : null;
+  if (pc) set.pc = pc; // peso corporeo di oggi: resta con la serie anche quando cambierà
   state.sets.push(set);
   if (!cur.inizio) cur.inizio = ora;
   cur.lastAt = Date.now();
@@ -741,6 +751,7 @@ function exCard(s) {
     ? (last.partenza ? `Partenza ${setsTxt(last.serie)}` : `Ultima volta ${setsTxt(last.serie)} · ${esc(relDay(last.data))}`)
     : '<span class="none">Prima volta</span>';
   const prog = progressione(s);
+  const cl = isCL(s.nome);
   const setRow = r => {
     const st = r.set;
     const label = st.tipo === 'drop' ? 'D' : st.tipo === 'riscaldamento' ? 'R' : r.n;
@@ -761,13 +772,13 @@ function exCard(s) {
       ${s.orig && s.nome !== s.orig ? `<div class="ex-sub">al posto di ${esc(s.orig)}, solo per oggi</div>` : ''}
       ${s.extra ? '<div class="ex-sub">aggiunto per oggi</div>' : ''}
       <div class="ex-meta">${esc(meta)}</div>
-      <div class="ex-last">${lastTxt}${prog ? ` <span class="prog-hint">prova ${fmtN(prog)} kg</span>` : ''}</div>
+      <div class="ex-last">${lastTxt}${prog ? ` <span class="prog-hint">prova ${cl ? '+' : ''}${fmtN(prog)} kg</span>` : ''}</div>
       ${ex && ex.note ? `<div class="ex-note">${esc(ex.note)}</div>` : ''}
       ${p.note ? `<div class="ex-note">${esc(p.note)}</div>` : ''}
     </div>
-    <div class="set-head"><span>Serie</span><span>Carico (kg)</span><span>Rip</span><span></span></div>
+    <div class="set-head"><span>Serie</span><span>${cl ? 'In più (kg)' : 'Carico (kg)'}</span><span>Rip</span><span></span></div>
     <div class="sets">${rows.map(setRow).join('')}</div>
-    <div class="ex-foot"><button class="mini" data-act="addset">+ Serie</button>${barOf(s.nome) !== null ? `<button class="plates-btn" data-act="plates">${platesLine(s, rows)}</button>` : ''}</div>
+    <div class="ex-foot"><button class="mini" data-act="addset">+ Serie</button>${barOf(s.nome) !== null ? `<button class="plates-btn" data-act="plates">${platesLine(s, rows)}</button>` : ''}${cl ? `<div class="plates-btn bw-line">${bwLine(s, rows)}</div>` : ''}</div>
   </div>`;
 }
 
@@ -804,7 +815,11 @@ function bindWorkout() {
     $('[data-act="hist"]', card).onclick = () => openExerciseHistory(s.nome, s.mono);
     const pb = $('[data-act="plates"]', card);
     if (pb) pb.onclick = () => openPlates(s);
-    const refreshPlates = () => { if (pb) pb.innerHTML = platesLine(s, rowsOf(s)); };
+    const bw = $('.bw-line', card);
+    const refreshPlates = () => {
+      if (pb) pb.innerHTML = platesLine(s, rowsOf(s));
+      if (bw) bw.innerHTML = bwLine(s, rowsOf(s));
+    };
     $('[data-act="addset"]', card).onclick = () => {
       state.cur.extraRows[s.slot] = (state.cur.extraRows[s.slot] || 0) + 1;
       saveCur();
@@ -968,7 +983,7 @@ function openSetSheet(s, row) {
   const canRemoveRow = !row.done && row.n > planned && row.n === rowsOf(s).length;
   openSheet(`
     <h2>${esc(s.nome)} · serie ${row.n}</h2>
-    <p class="sheet-sub">${fmtN(st.carico)} kg × ${Math.round(st.rip)}${row.done ? ` · registrata alle ${esc(row.done.ora)}` : ' · da fare'}</p>
+    <p class="sheet-sub">${caricoTxt(st.carico, pcOf(s, st))} × ${Math.round(st.rip)}${row.done ? ` · registrata alle ${esc(row.done.ora)}` : ' · da fare'}</p>
     <div class="seg" id="ssTipo">${TIPI.map(([v, l]) => `<button data-v="${v}" class="${st.tipo === v ? 'on' : ''}">${l}</button>`).join('')}</div>
     <div class="opt-row"><button class="toggle${st.cedimento ? ' on' : ''}" id="ssCed">Cedimento</button></div>
     <label class="field">Note
@@ -1657,10 +1672,16 @@ const histCache = {}; // norm(nome) → sessioni dell'esercizio (risposta di his
 
 /** 1RM stimato (Epley), come la colonna O del Log. */
 function e1rm(carico, rip) { return rip > 0 && carico > 0 ? Math.round(carico * (1 + rip / 30) * 10) / 10 : 0; }
-/** "42,5 × 10/10/9*": il carico si ripete solo quando cambia. */
+/** "42,5 × 10/10/9*": il carico (a corpo libero col peso corporeo) si ripete solo quando cambia. */
 function setsTxt(serie) {
   return serie.filter(x => x.tipo !== 'riscaldamento')
-    .map((x, i, a) => (i === 0 || x.carico !== a[i - 1].carico ? fmtN(x.carico) + ' × ' : '') + x.rip + (x.cedimento ? '*' : '')).join('/');
+    .map((x, i, a) => (i === 0 || tot(x) !== tot(a[i - 1]) ? fmtN(tot(x)) + ' × ' : '') + x.rip + (x.cedimento ? '*' : '')).join('/');
+}
+/** "99,6 kg (corpo 89,6 + 10)" a corpo libero, altrimenti "42,5 kg". */
+function caricoTxt(carico, pc) {
+  if (!(pc > 0)) return `${fmtN(carico)} kg`;
+  const c = Number(carico) || 0;
+  return `${fmtN(rq(pc + c))} kg (corpo ${fmtN(pc)}${c ? ` ${c > 0 ? '+' : '−'} ${fmtN(Math.abs(c))}` : ''})`;
 }
 /** Le modifiche ancora in coda valgono già: le applico ai dati letti dal foglio. */
 function applyPending(serie) {
@@ -1754,7 +1775,7 @@ async function openSessionDetail(id) {
 
 function sessionSummary(serie) {
   const valide = serie.filter(s => s.tipo !== 'riscaldamento');
-  return { serie: valide.length, volume: Math.round(valide.reduce((t, s) => t + s.carico * s.rip, 0)) };
+  return { serie: valide.length, volume: Math.round(valide.reduce((t, s) => t + tot(s) * s.rip, 0)) };
 }
 
 function drawSessionDetail(id) {
@@ -1789,7 +1810,7 @@ function drawSessionDetail(id) {
       const label = s.tipo === 'drop' ? 'D' : s.tipo === 'riscaldamento' ? 'R' : s.n;
       const tags = [s.tipo !== 'normale' ? tipoLabel(s.tipo).toLowerCase() : '', s.cedimento ? 'cedimento' : '', s.note || ''].filter(Boolean).join(' · ');
       return `<button class="set-li" data-id="${esc(s.id)}"${live ? ' disabled' : ''}><span class="n${s.cedimento ? ' ced' : ''}">${label}</span>
-        <span class="v">${fmtN(s.carico)} kg × ${s.rip}</span><span class="t">${esc(tags)}</span>${live ? '' : '<span class="chev">›</span>'}</button>`;
+        <span class="v">${esc(caricoTxt(s.carico, s.pc))} × ${s.rip}</span><span class="t">${esc(tags)}</span>${live ? '' : '<span class="chev">›</span>'}</button>`;
     }).join('')}</div>`).join('') || '<p class="muted">Nessuna serie.</p>';
   if (!live) html += '<div class="sp lg"></div><button class="btn danger" id="sdDel">Elimina allenamento</button>';
   box.innerHTML = html;
@@ -1832,9 +1853,9 @@ function dopoModificaStorico(sessId) {
 function openSetEdit(sessId, set) {
   if (!set) return;
   openSheet(`<h2>${esc(set.esercizio)} · serie ${set.n}</h2>
-    <p class="sheet-sub">${esc(prettyDate(set.data))}${set.mono ? ' · monolaterale' : ''}</p>
+    <p class="sheet-sub">${esc(prettyDate(set.data))}${set.mono ? ' · monolaterale' : ''}${set.pc > 0 ? ` · peso corporeo ${fmtN(set.pc)} kg` : ''}</p>
     <div class="grid2">
-      <label class="field">Carico (kg)<input id="seCar" type="text" inputmode="decimal" autocomplete="off" value="${fmtN(set.carico)}"></label>
+      <label class="field">${set.pc > 0 ? 'In più (kg)' : 'Carico (kg)'}<input id="seCar" type="text" inputmode="decimal" autocomplete="off" value="${fmtN(set.carico)}"></label>
       <label class="field">Ripetizioni<input id="seRip" type="text" inputmode="numeric" autocomplete="off" value="${set.rip}"></label>
     </div>
     <div class="field">Tipo
@@ -1946,11 +1967,11 @@ function variantSessions(sessioni, mono) {
     if (!serie.length) return;
     const valide = serie.filter(s => s.tipo !== 'riscaldamento');
     let top = null;
-    valide.forEach(s => { const e = e1rm(s.carico, s.rip); if (!top || e > top.e1rm) top = { e1rm: e, carico: s.carico, rip: s.rip }; });
+    valide.forEach(s => { const e = e1rm(tot(s), s.rip); if (!top || e > top.e1rm) top = { e1rm: e, carico: tot(s), rip: s.rip }; });
     out.push({
       sessione: x.sessione, data: x.data, giorno: x.giorno, serie,
-      top, maxCarico: valide.reduce((m, s) => Math.max(m, s.carico), 0),
-      volume: Math.round(valide.reduce((t, s) => t + s.carico * s.rip, 0)),
+      top, maxCarico: valide.reduce((m, s) => Math.max(m, tot(s)), 0),
+      volume: Math.round(valide.reduce((t, s) => t + tot(s) * s.rip, 0)),
     });
   });
   return out.sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
@@ -1982,7 +2003,7 @@ function drawExerciseHistory(nome, variante, setVariante) {
   rows.forEach(r => {
     if (r.top && (!recE || r.top.e1rm > recE.e1rm)) recE = { ...r.top, data: r.data };
     r.serie.filter(s => s.tipo !== 'riscaldamento').forEach(s => {
-      if (!recC || s.carico > recC.carico || (s.carico === recC.carico && s.rip > recC.rip)) recC = { carico: s.carico, rip: s.rip, data: r.data };
+      if (!recC || tot(s) > recC.carico || (tot(s) === recC.carico && s.rip > recC.rip)) recC = { carico: tot(s), rip: s.rip, data: r.data };
     });
   });
   html += `<div class="stats">
@@ -2067,20 +2088,20 @@ function drawChart(el, pts, color, rec) {
 /* Riepilogo di fine allenamento                                       */
 /* ------------------------------------------------------------------ */
 
-/** Serie migliore per 1RM stimato (riscaldamento escluso): { e1rm, carico, rip } o null. */
+/** Serie migliore per 1RM stimato (riscaldamento escluso; carico = peso sollevato): { e1rm, carico, rip } o null. */
 function topOf(serie) {
   let top = null;
   serie.filter(x => x.tipo !== 'riscaldamento').forEach(x => {
-    const e = e1rm(x.carico, x.rip);
-    if (e > 0 && (!top || e > top.e1rm)) top = { e1rm: e, carico: x.carico, rip: x.rip };
+    const e = e1rm(tot(x), x.rip);
+    if (e > 0 && (!top || e > top.e1rm)) top = { e1rm: e, carico: tot(x), rip: x.rip };
   });
   return top;
 }
 /** Carico più alto (a parità, più ripetizioni), riscaldamento escluso. */
 function maxOf(serie) {
   let m = null;
-  serie.filter(x => x.tipo !== 'riscaldamento' && x.carico > 0 && x.rip > 0).forEach(x => {
-    if (!m || x.carico > m.carico || (x.carico === m.carico && x.rip > m.rip)) m = { carico: x.carico, rip: x.rip };
+  serie.filter(x => x.tipo !== 'riscaldamento' && tot(x) > 0 && x.rip > 0).forEach(x => {
+    if (!m || tot(x) > m.carico || (tot(x) === m.carico && x.rip > m.rip)) m = { carico: tot(x), rip: x.rip };
   });
   return m;
 }
@@ -2213,6 +2234,18 @@ function platesLine(s, rows) {
   return `<span>Dischi per lato</span><b>${esc(platesTxt(platesFor(r.set.carico, barOf(s.nome))))}</b>`;
 }
 
+/** Corpo libero: peso sollevato della prossima serie (peso corporeo + carico in più). */
+function bwLine(s, rows) {
+  const r = nextRow(rows);
+  const pc = r ? pcOf(s, r.set) : pesoCorporeo();
+  if (!pc) {
+    const p = boot().pesoCorporeo;
+    return `<span>Peso corporeo</span><b>${esc(p && p.errore ? 'non disponibile' : 'aggiorna lo script')}</b>`;
+  }
+  const c = r ? Number(r.set.carico) || 0 : 0;
+  return `<span>Corpo ${fmtN(pc)}${c ? ` ${c > 0 ? '+' : '−'} ${fmtN(Math.abs(c))}` : ''}</span><b>${fmtN(rq(pc + c))} kg</b>`;
+}
+
 function openPlates(s) {
   const k = norm(s.nome);
   const def = barDef(s.nome);
@@ -2287,7 +2320,7 @@ async function loadStats(force = false) {
 /** Serie dei Progressi: quelle del foglio con le modifiche in coda, più quelle non ancora arrivate. */
 function statsSets() {
   const base = (state.stats ? state.stats.serie : []).map(a => ({
-    id: a[0], data: a[1], sessione: a[2], esercizio: a[3], carico: Number(a[4]) || 0, rip: Number(a[5]) || 0, tipo: a[6] || 'normale', mono: Boolean(a[7]),
+    id: a[0], data: a[1], sessione: a[2], esercizio: a[3], carico: Number(a[4]) || 0, rip: Number(a[5]) || 0, tipo: a[6] || 'normale', mono: Boolean(a[7]), pc: Number(a[8]) || 0,
   }));
   const all = applyPending(base);
   const ids = new Set(all.map(x => x.id));
@@ -2598,6 +2631,17 @@ function drawBackup() {
     Le copie (le ultime 8) sono nella cartella «Backup Scheda allenamento», accanto al foglio.`;
 }
 
+function drawPeso() {
+  const info = $('#pesoInfo');
+  if (!info) return;
+  const p = state.boot && state.boot.pesoCorporeo;
+  if (!state.boot) { info.textContent = 'Prima collega lo script.'; return; }
+  if (!p) { info.textContent = 'Serve la nuova versione dello script (Gestisci deployment, Nuova versione).'; return; }
+  info.innerHTML = p.kg
+    ? `<b>${fmtN(p.kg)} kg</b>, pesata ${esc(relDay(p.data))} (Turboanalisi).`
+    : `Non disponibile: ${esc(p.errore || '')}`;
+}
+
 async function backupNow() {
   if (!configured()) { toast('Prima collega lo script'); return; }
   if (!navigator.onLine) { toast('Serve la rete per fare il backup'); return; }
@@ -2627,6 +2671,7 @@ function renderSettings() {
   }
   if (!editing()) drawAttrezzi();
   drawBackup();
+  drawPeso();
   $('#appVersion').textContent = APP_VERSION;
 }
 

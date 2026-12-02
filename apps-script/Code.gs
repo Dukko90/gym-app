@@ -7,7 +7,7 @@
  * dello script (vedi setup()).
  *
  * Il foglio resta la fonte di verità. Lo script scrive solo le colonne di dati:
- * le colonne calcolate (Esercizi C e H:K, Log/Archivio O:P, Dashboard) restano formule.
+ * le colonne calcolate (Esercizi C e H:K, Log/Archivio P:Q, Dashboard) restano formule.
  */
 
 const SH = {
@@ -30,8 +30,11 @@ function tz_() {
 }
 
 // Log e Archivio: A Data, B Ora, C Sessione, D Giorno, E Esercizio, F Serie n°, G Carico (kg), H Rip,
-// I Tipo, J Cedimento, K Note, L ID, M Ordine, N Monolaterale. O (e1RM) e P (Volume) sono ARRAYFORMULA: non si scrivono.
-const L = { DATA: 0, ORA: 1, SESS: 2, GIORNO: 3, ES: 4, N: 5, CARICO: 6, RIP: 7, TIPO: 8, CED: 9, NOTE: 10, ID: 11, ORD: 12, MONO: 13 };
+// I Tipo, J Cedimento, K Note, L ID, M Ordine, N Monolaterale, O Peso corporeo (kg).
+// P (e1RM) e Q (Volume) sono ARRAYFORMULA: non si scrivono.
+// Esercizi a corpo libero (attrezzo "Corpo libero"): G è il peso in più, O il peso corporeo di quel giorno;
+// il peso sollevato è G + O e vale per e1RM, volume e record.
+const L = { DATA: 0, ORA: 1, SESS: 2, GIORNO: 3, ES: 4, N: 5, CARICO: 6, RIP: 7, TIPO: 8, CED: 9, NOTE: 10, ID: 11, ORD: 12, MONO: 13, PC: 14 };
 const TIPI = ['normale', 'drop', 'riscaldamento'];
 
 // Programma: A Programma, B Giorno, C Ordine, D Esercizio, E Serie, F Drop set, G Rip min, H Rip max, I Recupero (s),
@@ -43,6 +46,8 @@ const P_MONO = 10;
  * lo script legge e scrive le colonne di prima, così non finisce mai sopra le formule di e1RM e Volume.
  */
 const MONO = 'Monolaterale';
+const PC_HEAD = 'Peso corporeo (kg)';
+const CORPO_LIBERO = 'corpo libero'; // attrezzo degli esercizi in cui si solleva il proprio peso (chiave)
 const COLS_ = {};
 function colonne_(sheet, colMono) {
   if (!sheet) return colMono;
@@ -53,7 +58,17 @@ function colonne_(sheet, colMono) {
   }
   return COLS_[n];
 }
-function logCols_(sheet) { return colonne_(sheet, L.MONO); }
+/** Colonne di dati di Log/Archivio: fino a N (Monolaterale) e, se c'è, O (Peso corporeo). */
+function logCols_(sheet) {
+  const base = colonne_(sheet, L.MONO);
+  if (!sheet || base <= L.MONO) return base;
+  const k = sheet.getName() + '|pc';
+  if (COLS_[k] === undefined) {
+    COLS_[k] = sheet.getMaxColumns() > L.PC && String(sheet.getRange(1, L.PC + 1).getValue()).trim() === PC_HEAD
+      ? L.PC + 1 : base;
+  }
+  return COLS_[k];
+}
 function progCols_(sheet) { return colonne_(sheet, P_MONO); }
 /** Chiave dell'ultima volta: le serie a un braccio/gamba sono separate da quelle a due. */
 function chiaveUltime_(nome, mono) { return key_(nome) + (mono ? '|mono' : ''); }
@@ -109,6 +124,8 @@ function test() {
   const conUltima = Object.keys(b.ultime).length;
   Logger.log('Programma attivo: %s. Esercizi: %s (%s con un\'ultima volta). Righe di programma: %s. Giorni: %s',
     b.impostazioni.programmaAttivo, b.esercizi.length, conUltima, b.programma.length, b.giorni.join(', '));
+  const p = b.pesoCorporeo;
+  Logger.log(p.kg ? 'Peso corporeo: %s kg (pesata del %s)' : 'Peso corporeo: %s', p.kg || p.errore, p.data);
 }
 
 /* ------------------------------------------------------------------ */
@@ -369,7 +386,7 @@ function blocchi_(idx) {
 /* ------------------------------------------------------------------ */
 
 /**
- * Impostazioni: A:B valori (B2 programma attivo, B3 recupero), D:E programmi,
+ * Impostazioni: A:B valori (B2 programma attivo, B3 recupero, B4 ID o link del foglio Turboanalisi), D:E programmi,
  * G giorni, I:J codici dei gruppi muscolari, L:M passo predefinito per attrezzo, N peso del bilanciere,
  * poi la tabella delle serie a settimana per gruppo (codice, nome = formula, minimo, massimo).
  * Le colonne N e della tabella si trovano dall'intestazione: possono mancare o spostarsi.
@@ -414,6 +431,7 @@ function impostazioni_() {
     layout: lay,
     programmaAttivo: String(v[0][1] || '').trim(),
     recupero: num_(v[1][1]) || 120,
+    turboanalisi: idFoglio_(v[2] ? v[2][1] : ''),
     programmi: col(3, 4).map(x => ({ codice: x.a, descrizione: String(x.b || '').trim() })),
     giorni: col(6, 6).map(x => x.a),
     gruppi: gruppi,
@@ -506,13 +524,20 @@ function rowToSet_(r) {
     note: String(r[L.NOTE] || ''),
     ordine: numOrNull_(r[L.ORD]),
     mono: si_(r[L.MONO]),
+    pc: numOrNull_(r[L.PC]), // peso corporeo (solo esercizi a corpo libero)
   };
+}
+
+/** Peso sollevato: il carico più il peso corporeo negli esercizi a corpo libero. */
+function tot_(s) {
+  return Math.round((s.carico + (s.pc || 0)) * 100) / 100;
 }
 
 function setToRow_(s, cols) {
   const row = [parseDate_(s.data), s.ora, txt_(s.sessione), txt_(s.giorno), txt_(s.esercizio), s.n, s.carico, s.rip,
     s.tipo, s.cedimento ? 'sì' : '', txt_(s.note), txt_(s.id), s.ordine === null ? '' : s.ordine];
   if (cols > L.MONO) row.push(s.mono ? 'sì' : '');
+  if (cols > L.PC) row.push(s.pc ? s.pc : '');
   return row;
 }
 
@@ -570,6 +595,7 @@ function bootstrap_() {
   const log = logRows_().rows;
   return {
     impostazioni: { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero, backup: ultimoBackup_() },
+    pesoCorporeo: pesoCorporeo_(imp),
     programmi: imp.programmi,
     giorni: imp.giorni,
     gruppi: imp.gruppi,
@@ -632,6 +658,7 @@ function e1rm_(carico, rip) {
  * Record di sempre di ogni esercizio (bilaterale e monolaterale separati), da Log e Archivio,
  * senza riscaldamento e senza i valori di partenza:
  * { chiave: { e1rm, carico, rip, data, sessione, maxCarico, maxRip, maxData, maxSessione } }.
+ * I carichi sono il peso sollevato (a corpo libero col peso corporeo).
  * L'app li usa per il riepilogo di fine allenamento (record battuti).
  */
 function record_(log) {
@@ -640,18 +667,19 @@ function record_(log) {
     const nome = String(r[L.ES] || '').trim();
     if (!nome) return;
     const s = rowToSet_(r);
-    if (s.tipo === 'riscaldamento' || s.carico <= 0 || s.rip <= 0) return;
+    const t = tot_(s); // a corpo libero conta anche il peso corporeo
+    if (s.tipo === 'riscaldamento' || t <= 0 || s.rip <= 0) return;
     const k = chiaveUltime_(nome, s.mono);
-    const e = e1rm_(s.carico, s.rip);
+    const e = e1rm_(t, s.rip);
     const cur = out[k];
     if (!cur) {
-      out[k] = { e1rm: e, carico: s.carico, rip: s.rip, data: s.data, sessione: s.sessione,
-        maxCarico: s.carico, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione };
+      out[k] = { e1rm: e, carico: t, rip: s.rip, data: s.data, sessione: s.sessione,
+        maxCarico: t, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione };
       return;
     }
-    if (e > cur.e1rm) Object.assign(cur, { e1rm: e, carico: s.carico, rip: s.rip, data: s.data, sessione: s.sessione });
-    if (s.carico > cur.maxCarico || (s.carico === cur.maxCarico && s.rip > cur.maxRip)) {
-      Object.assign(cur, { maxCarico: s.carico, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione });
+    if (e > cur.e1rm) Object.assign(cur, { e1rm: e, carico: t, rip: s.rip, data: s.data, sessione: s.sessione });
+    if (t > cur.maxCarico || (t === cur.maxCarico && s.rip > cur.maxRip)) {
+      Object.assign(cur, { maxCarico: t, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione });
     }
   });
   return out;
@@ -698,7 +726,9 @@ function normSet_(s) {
     note: String(s.note || '').trim(),
     ordine: numOrNull_(s.ordine),
     mono: si_(s.mono),
+    pc: numOrNull_(s.pc),
   };
+  if (!(set.pc > 0)) set.pc = null;
   parseDate_(set.data); // solleva un errore se la data non è valida
   if (!set.sessione) set.sessione = 'sess-' + set.data + '-' + key_(set.giorno || 'libero').replace(/\s+/g, '');
   if (set.carico < 0 || set.rip < 0) throw new Error('Carico e ripetizioni non possono essere negativi');
@@ -719,8 +749,16 @@ function addSets_(sets) {
   const rows = [];
   const result = [];
   const nuoveSessioni = {};
+  const cl = corpoLibero_();
+  let peso; // peso corporeo attuale, letto solo se serve
   sets.forEach(x => {
     const s = normSet_(x);
+    // corpo libero: il peso corporeo lo manda l'app (quello che vedevi); se manca, l'ultima pesata
+    if (!cl[key_(s.esercizio)]) s.pc = null;
+    else if (!s.pc) {
+      if (peso === undefined) peso = pesoCorporeo_(impostazioni_()).kg || null;
+      s.pc = peso;
+    }
     result.push(s);
     if (existing[s.id]) return; // già salvata
     existing[s.id] = true;
@@ -812,7 +850,14 @@ function updateSet_(req) {
   if (req.cedimento !== undefined) r[L.CED] = si_(req.cedimento) ? 'sì' : '';
   if (req.note !== undefined) r[L.NOTE] = String(req.note || '').trim();
   if (req.ordine !== undefined) r[L.ORD] = numOrNull_(req.ordine) === null ? '' : numOrNull_(req.ordine);
-  if (req.esercizio !== undefined) r[L.ES] = nome_(req.esercizio);
+  if (req.esercizio !== undefined) {
+    r[L.ES] = nome_(req.esercizio);
+    // spostata su un altro esercizio: il peso corporeo vale solo se il nuovo è a corpo libero
+    if (r.length > L.PC) {
+      if (!corpoLibero_()[key_(r[L.ES])]) r[L.PC] = '';
+      else if (!(num_(r[L.PC]) > 0)) r[L.PC] = pesoCorporeo_(impostazioni_()).kg || '';
+    }
+  }
   if (req.mono !== undefined && r.length > L.MONO) r[L.MONO] = si_(req.mono) ? 'sì' : '';
   // da Sessione (C) all'ultima colonna di dati in una sola scrittura; data e ora restano quelle della cella
   const out = r.slice(L.SESS).map((x, i) => {
@@ -874,7 +919,7 @@ function riepilogo_(serie) {
   return {
     serie: valide.length,
     esercizi: esercizi,
-    volume: Math.round(valide.reduce((t, s) => t + s.carico * s.rip, 0)),
+    volume: Math.round(valide.reduce((t, s) => t + tot_(s) * s.rip, 0)),
   };
 }
 
@@ -931,7 +976,7 @@ function history_(esercizio, limit, mono) {
 /**
  * Dati per la sezione Progressi dell'app (serie a settimana per gruppo muscolare, bilancio del bimestre):
  * tutte le serie e le sessioni dalla data dal (yyyy-MM-dd; di default 26 settimane fa), da Log e Archivio.
- * Le serie sono compatte: [id, data, sessione, esercizio, carico, rip, tipo, mono (0/1)].
+ * Le serie sono compatte: [id, data, sessione, esercizio, carico, rip, tipo, mono (0/1), peso corporeo (0 = no)].
  */
 function stats_(dal) {
   let da = String(dal || '').trim();
@@ -946,12 +991,116 @@ function stats_(dal) {
     if (!String(r[L.ES] || '').trim()) return;
     const s = rowToSet_(r);
     if (!s.data || s.data < da) return;
-    serie.push([s.id, s.data, s.sessione, s.esercizio, s.carico, s.rip, s.tipo, s.mono ? 1 : 0]);
+    serie.push([s.id, s.data, s.sessione, s.esercizio, s.carico, s.rip, s.tipo, s.mono ? 1 : 0, s.pc || 0]);
   });
   const sessioni = sessioniRows_().rows.map(rowToSession_)
     .filter(s => s.id && s.data && s.data >= da)
     .map(s => ({ id: s.id, data: s.data, programma: s.programma, giorno: s.giorno, inizio: s.inizio, fine: s.fine }));
   return { dal: da, serie: serie, sessioni: sessioni };
+}
+
+/* ------------------------------------------------------------------ */
+/* Peso corporeo (dal foglio Turboanalisi dell'app della salute)       */
+/* ------------------------------------------------------------------ */
+
+const TA_MISURE = 'Misure'; // Turboanalisi: A Data, B Peso (kg), una riga al giorno
+const PESO_CACHE_S = 300;
+
+/** ID di un foglio Google da un ID o da un link incollato in Impostazioni. */
+function idFoglio_(v) {
+  const s = String(v || '').trim();
+  const m = /\/d\/([-\w]{25,})/.exec(s);
+  return m ? m[1] : /^[-\w]{25,}$/.test(s) ? s : '';
+}
+
+/** Le pesate di Turboanalisi, dalla più vecchia: [{ data: 'yyyy-MM-dd', kg }]. */
+function pesate_(imp) {
+  if (!imp.turboanalisi) throw new Error('Manca il foglio Turboanalisi in Impostazioni (B4)');
+  let ss;
+  try {
+    ss = SpreadsheetApp.openById(imp.turboanalisi);
+  } catch (err) {
+    throw new Error('Non riesco ad aprire il foglio Turboanalisi: ' + ((err && err.message) || err));
+  }
+  const s = ss.getSheetByName(TA_MISURE);
+  if (!s) throw new Error('Nel foglio Turboanalisi manca la scheda ' + TA_MISURE);
+  const last = s.getLastRow();
+  if (last < 2) return [];
+  const out = [];
+  s.getRange(2, 1, last - 1, 2).getValues().forEach(r => {
+    const data = cellDate_(r[0]);
+    const kg = numOrNull_(r[1]);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(data) && kg > 0) out.push({ data: data, kg: kg });
+  });
+  return out.sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
+}
+
+/** Peso del giorno: l'ultima pesata fino a quella data; prima della prima pesata, la prima. */
+function pesoAl_(pesate, data) {
+  let p = null;
+  pesate.forEach(x => { if (x.data <= data) p = x; });
+  return p || pesate[0] || null;
+}
+
+/**
+ * Peso corporeo attuale (l'ultima pesata): { kg, data } oppure { kg: null, errore }.
+ * Tenuto in cache qualche minuto: aprire l'altro foglio costa.
+ */
+function pesoCorporeo_(imp) {
+  const cache = CacheService.getScriptCache();
+  const k = 'peso|' + imp.turboanalisi;
+  const c = cache.get(k);
+  if (c) return JSON.parse(c);
+  let out;
+  try {
+    const p = pesate_(imp);
+    const u = p[p.length - 1];
+    out = u ? { kg: u.kg, data: u.data } : { kg: null, errore: 'Nessuna pesata in Turboanalisi' };
+  } catch (err) {
+    return { kg: null, errore: String((err && err.message) || err) };
+  }
+  cache.put(k, JSON.stringify(out), PESO_CACHE_S);
+  return out;
+}
+
+/** Esercizi a corpo libero (attrezzo "Corpo libero"): { chiave: true }. */
+function corpoLibero_() {
+  const s = sheet_(SH.ESERCIZI);
+  const last = lastRow_(s);
+  const out = {};
+  if (last < 2) return out;
+  s.getRange(2, 1, last - 1, 4).getValues().forEach(r => {
+    if (String(r[0]).trim() && key_(r[3]) === CORPO_LIBERO) out[key_(r[0])] = true;
+  });
+  return out;
+}
+
+/**
+ * Un esercizio è diventato a corpo libero (on) o non lo è più: nelle sue serie già registrate
+ * (Log, Archivio, Valori di partenza) scrivo il peso corporeo di quel giorno, o lo tolgo.
+ */
+function pesoSerie_(nome, on, imp) {
+  const k = key_(nome);
+  let pesate = null;
+  if (on) {
+    try { pesate = pesate_(imp); } catch (err) { pesate = []; }
+    if (!pesate.length) return; // senza pesate le serie restano col solo carico
+  }
+  [sheet_(SH.LOG), ss_().getSheetByName(SH.ARCHIVIO), ss_().getSheetByName(SH.PARTENZA)].forEach(s => {
+    if (!s || logCols_(s) <= L.PC) return;
+    const t = righe_(s, logCols_);
+    if (!t.rows.length) return;
+    let cambiate = false;
+    const col = t.rows.map(r => {
+      if (key_(r[L.ES]) !== k) return [r[L.PC]];
+      cambiate = true;
+      if (!on) return [''];
+      if (num_(r[L.PC]) > 0) return [r[L.PC]];
+      const p = pesoAl_(pesate, cellDate_(r[L.DATA]));
+      return [p ? p.kg : ''];
+    });
+    if (cambiate) s.getRange(2, L.PC + 1, col.length, 1).setValues(col);
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1062,6 +1211,10 @@ function saveExercise_(vecchioNome, e) {
   s.getRange(rowNum, 4, 1, 4).setValues([[txt_(v.attrezzo), v.passo === null ? '' : v.passo, v.monoBi ? 'sì' : '', txt_(v.note)]]);
   if (esCols_(s) > ES_SEC) s.getRange(rowNum, ES_SEC + 1).setValue(txt_(v.secondari.join(', ')));
   if (cur && nome !== cur.nome) rinomina_(cur.nome, nome);
+  // diventato (o non più) a corpo libero: riempio (o tolgo) il peso corporeo delle serie già registrate
+  const eraCl = Boolean(cur) && key_(cur.attrezzo) === CORPO_LIBERO;
+  const ora = key_(v.attrezzo) === CORPO_LIBERO;
+  if (cur && eraCl !== ora) pesoSerie_(nome, ora, imp);
   const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : '', '', '', '', v.secondari], imp);
   out.ultimaData = cur ? cur.ultimaData : '';
   return out;
