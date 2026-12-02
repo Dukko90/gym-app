@@ -593,6 +593,9 @@ function bootstrap_() {
   const es = esercizi_(imp);
   const sessioni = sessioniRows_().rows.map(rowToSession_).filter(s => s.id);
   const log = logRows_().rows;
+  const arch = archivioRows_().rows;
+  const progDi = {}; // sessione → programma
+  sessioni.forEach(s => { progDi[s.id] = s.programma; });
   return {
     impostazioni: { programmaAttivo: imp.programmaAttivo, recupero: imp.recupero, backup: ultimoBackup_() },
     pesoCorporeo: pesoCorporeo_(imp),
@@ -602,8 +605,9 @@ function bootstrap_() {
     attrezzi: imp.attrezzi,
     esercizi: es.list.map(e => { const o = Object.assign({}, e); delete o.row; return o; }),
     programma: programma_(),
-    ultime: ultime_(es, log),
-    record: record_(log),
+    ultime: ultime_(es, log, arch, progDi),
+    ultimeProg: ultimeProg_(log, arch, progDi),
+    record: record_(log, arch),
     giorniUltimi: giorniUltimi_(sessioni),
     sessioniRecenti: sessioni.sort(cmpSessioni_).slice(0, 5),
     oggi: fmtDate_(new Date()),
@@ -616,20 +620,43 @@ function bootstrap_() {
  * Legge il Log; l'Archivio solo per gli esercizi che lì non ci sono ma hanno
  * un'ultima volta (succede quando torni al programma dell'altro bimestre).
  */
-function ultime_(es, log) {
+function ultime_(es, log, archRows, progDi) {
   const out = {};
   ultimeDa_(log || logRows_().rows, out);
   const mancano = es.list.some(e => e.ultimaData && !out[chiaveUltime_(e.nome, false)] && !out[chiaveUltime_(e.nome, true)]);
   if (mancano) {
     const arch = {};
-    ultimeDa_(archivioRows_().rows, arch);
+    ultimeDa_(archRows || archivioRows_().rows, arch);
     Object.keys(arch).forEach(k => { if (!out[k]) out[k] = arch[k]; });
   }
+  // programma della sessione: l'app non suggerisce di salire se l'ultima volta era in un altro programma
+  Object.keys(out).forEach(k => { const p = (progDi || {})[out[k].sessione]; if (p) out[k].programma = p; });
   // esercizi mai fatti da quando c'è lo storico: si riparte dai valori di partenza
   const part = {};
   ultimeDa_(partenzaRows_().rows, part);
   Object.keys(part).forEach(k => { if (!out[k]) out[k] = Object.assign(part[k], { partenza: true }); });
   Object.keys(out).forEach(k => out[k].serie.sort((a, b) => a.n - b.n));
+  return out;
+}
+
+/**
+ * Le serie dell'ultima volta di ogni esercizio, separate per programma: { A: { chiave: {...} }, B: {...} }.
+ * Con due programmi a range diversi (es. 5-7 e 8-10) l'app precompila dall'ultima volta nello stesso programma.
+ * Legge Log e Archivio (tornando a un programma dopo un bimestre, le sue serie possono essere archiviate).
+ */
+function ultimeProg_(log, archRows, progDi) {
+  const per = {};
+  archRows.concat(log).forEach(r => {
+    const p = progDi[String(r[L.SESS] || '')];
+    if (p) (per[p] = per[p] || []).push(r);
+  });
+  const out = {};
+  Object.keys(per).forEach(p => {
+    const o = {};
+    ultimeDa_(per[p], o);
+    Object.keys(o).forEach(k => { o[k].programma = p; o[k].serie.sort((a, b) => a.n - b.n); });
+    out[p] = o;
+  });
   return out;
 }
 
@@ -657,13 +684,14 @@ function e1rm_(carico, rip) {
 /**
  * Record di sempre di ogni esercizio (bilaterale e monolaterale separati), da Log e Archivio,
  * senza riscaldamento e senza i valori di partenza:
- * { chiave: { e1rm, carico, rip, data, sessione, maxCarico, maxRip, maxData, maxSessione } }.
+ * { chiave: { e1rm, carico, rip, data, sessione, maxCarico, maxRip, maxData, maxSessione, perRip } }.
+ * perRip = carico più alto per ogni numero esatto di ripetizioni: { 7: { carico, data, sessione } }.
  * I carichi sono il peso sollevato (a corpo libero col peso corporeo).
  * L'app li usa per il riepilogo di fine allenamento (record battuti).
  */
-function record_(log) {
+function record_(log, archRows) {
   const out = {};
-  archivioRows_().rows.concat(log || logRows_().rows).forEach(r => {
+  (archRows || archivioRows_().rows).concat(log || logRows_().rows).forEach(r => {
     const nome = String(r[L.ES] || '').trim();
     if (!nome) return;
     const s = rowToSet_(r);
@@ -674,9 +702,12 @@ function record_(log) {
     const cur = out[k];
     if (!cur) {
       out[k] = { e1rm: e, carico: t, rip: s.rip, data: s.data, sessione: s.sessione,
-        maxCarico: t, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione };
+        maxCarico: t, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione,
+        perRip: { [s.rip]: { carico: t, data: s.data, sessione: s.sessione } } };
       return;
     }
+    const pr = cur.perRip[s.rip];
+    if (!pr || t > pr.carico) cur.perRip[s.rip] = { carico: t, data: s.data, sessione: s.sessione };
     if (e > cur.e1rm) Object.assign(cur, { e1rm: e, carico: t, rip: s.rip, data: s.data, sessione: s.sessione });
     if (t > cur.maxCarico || (t === cur.maxCarico && s.rip > cur.maxRip)) {
       Object.assign(cur, { maxCarico: t, maxRip: s.rip, maxData: s.data, maxSessione: s.sessione });

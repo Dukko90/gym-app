@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-02.1';
+const APP_VERSION = '2026-12-02.2';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -397,13 +397,24 @@ function editing() {
 function saveCur() { store.set('cur', state.cur); store.set('sets', state.sets); }
 function curSets() { return state.cur ? state.sets.filter(s => s.sessione === state.cur.id) : []; }
 
+/**
+ * L'ultima volta di un esercizio per un programma: quella nello stesso programma (i range di ripetizioni
+ * dei due bimestri possono essere diversi), altrimenti l'ultima in assoluto. Mai la sessione esclusa.
+ */
+function ultimaDi(k, programma, escludi) {
+  const pp = (boot().ultimeProg || {})[programma] || {};
+  const ok = u => u && u.sessione !== escludi;
+  if (ok(pp[k])) return pp[k];
+  return ok(boot().ultime[k]) ? boot().ultime[k] : null;
+}
 /** Copia delle "ultime volte" presa all'inizio: durante l'allenamento non devono diventare le serie di oggi. */
-function snapshotLast(list) {
+function snapshotLast(list, programma) {
   const out = {};
+  const cur = state.cur;
   list.forEach(x => {
     const k = vk(x.nome, x.mono);
-    const u = boot().ultime[k];
-    if (u && (!state.cur || u.sessione !== state.cur.id)) out[k] = u;
+    const u = ultimaDi(k, programma || (cur && cur.programma), cur && cur.id);
+    if (u) out[k] = u;
   });
   return out;
 }
@@ -419,6 +430,35 @@ function snapshotRec(list) {
   return out;
 }
 
+/** Record di un esercizio senza le serie di oggi: la copia presa all'inizio, o quello del foglio. */
+function recordDi(cur, k) {
+  if (cur && cur.record && cur.record[k]) return cur.record[k];
+  const r = (boot().record || {})[k];
+  return r && (!cur || (r.sessione !== cur.id && r.maxSessione !== cur.id)) ? r : null;
+}
+/**
+ * Record a R ripetizioni: il carico più alto sollevato per almeno R rip (85 × 7 vale anche come record a 5 e 6).
+ * perRip = { rip: { carico, data, sessione } } (carico = peso sollevato). Restituisce { carico, rip, data } o null.
+ */
+function rmDa(perRip, R, escludi) {
+  let best = null;
+  Object.keys(perRip || {}).forEach(k => {
+    const x = perRip[k], rip = Number(k);
+    if (rip < R || !x || x.sessione === escludi) return;
+    if (!best || x.carico > best.carico || (x.carico === best.carico && rip > best.rip)) best = { carico: x.carico, rip, data: x.data };
+  });
+  return best;
+}
+/** Carico più alto per ogni numero esatto di ripetizioni, da una lista di serie (riscaldamento escluso). */
+function perRipDi(serie, data) {
+  const out = {};
+  serie.filter(x => x.tipo !== 'riscaldamento' && x.rip > 0 && tot(x) > 0).forEach(x => {
+    const cur = out[x.rip];
+    if (!cur || tot(x) > cur.carico) out[x.rip] = { carico: tot(x), data: x.data || data, sessione: x.sessione };
+  });
+  return out;
+}
+
 function startSession(giorno) {
   const programma = activeProgram();
   state.cur = {
@@ -426,7 +466,7 @@ function startSession(giorno) {
     swaps: {}, extra: [], extraRows: {}, drafts: {}, ultime: {}, record: {},
   };
   const list = planOf(programma, giorno).map(p => ({ nome: p.esercizio, mono: p.mono }));
-  state.cur.ultime = snapshotLast(list);
+  state.cur.ultime = snapshotLast(list, programma);
   state.cur.record = snapshotRec(list.flatMap(x => [{ nome: x.nome, mono: false }, { nome: x.nome, mono: true }]));
   saveCur();
 }
@@ -447,8 +487,11 @@ function endSession(quiet = false) {
     b.giorniUltimi[cur.programma][cur.giorno] = cur.data;
     const byEx = {};
     curSets().forEach(s => { const k = vk(s.esercizio, s.mono); (byEx[k] = byEx[k] || []).push(s); });
+    b.ultimeProg = b.ultimeProg || {};
+    const up = b.ultimeProg[cur.programma] = b.ultimeProg[cur.programma] || {};
     Object.entries(byEx).forEach(([k, serie]) => {
-      b.ultime[k] = { esercizio: serie[0].esercizio, mono: Boolean(serie[0].mono), data: cur.data, sessione: cur.id, giorno: cur.giorno, serie: serie.sort((a, c) => a.n - c.n) };
+      b.ultime[k] = { esercizio: serie[0].esercizio, mono: Boolean(serie[0].mono), data: cur.data, sessione: cur.id, giorno: cur.giorno, programma: cur.programma, serie: serie.sort((a, c) => a.n - c.n) };
+      up[k] = b.ultime[k];
     });
     if (state.recent) {
       state.recent = [{ id: cur.id, data: cur.data, programma: cur.programma, giorno: cur.giorno, inizio: cur.inizio, fine,
@@ -488,8 +531,7 @@ function slots() {
 function lastOf(s) {
   const k = vk(s.nome, s.mono);
   if (state.cur && state.cur.ultime[k]) return state.cur.ultime[k];
-  const u = boot().ultime[k];
-  return u && (!state.cur || u.sessione !== state.cur.id) ? u : null;
+  return state.cur ? ultimaDi(k, state.cur.programma, state.cur.id) : boot().ultime[k] || null;
 }
 
 /** Le righe di un esercizio: le serie fatte oggi e quelle ancora da fare (rigate), già compilate. */
@@ -536,6 +578,8 @@ function progressione(s) {
   const last = lastOf(s);
   const max = s.plan.ripMax;
   if (!last || !max) return null;
+  // ultima volta in un altro programma: il range era diverso, il confronto col massimo non vale
+  if (last.programma && state.cur && last.programma !== state.cur.programma) return null;
   const normali = last.serie.filter(x => x.tipo === 'normale');
   if (normali.length < (s.plan.serie || 1) || !normali.every(x => x.rip >= max)) return null;
   const carico = Math.max(...normali.map(x => x.carico));
@@ -748,7 +792,7 @@ function exCard(s) {
     ex && ex.gruppoMuscolare ? ex.gruppoMuscolare : '',
   ].filter(Boolean).join(' · ');
   const lastTxt = last
-    ? (last.partenza ? `Partenza ${setsTxt(last.serie)}` : `Ultima volta ${setsTxt(last.serie)} · ${esc(relDay(last.data))}`)
+    ? (last.partenza ? `Partenza ${setsTxt(last.serie)}` : `Ultima volta ${setsTxt(last.serie)} · ${esc(relDay(last.data))}${last.programma && last.programma !== state.cur.programma ? ` · programma ${esc(last.programma)}` : ''}`)
     : '<span class="none">Prima volta</span>';
   const prog = progressione(s);
   const cl = isCL(s.nome);
@@ -756,13 +800,14 @@ function exCard(s) {
     const st = r.set;
     const label = st.tipo === 'drop' ? 'D' : st.tipo === 'riscaldamento' ? 'R' : r.n;
     const tag = [st.tipo === 'drop' ? 'drop set' : '', st.tipo === 'riscaldamento' ? 'riscaldamento' : '', st.cedimento ? 'cedimento' : '', st.note || ''].filter(Boolean).join(' · ');
+    const hint = recHint(s, r);
     const pending = r.done && state.outbox.some(o => o.type === 'add' && o.set.id === r.done.id);
     return `<div class="set ${r.done ? 'done' : 'ghost'}${pending ? ' pending' : ''}" data-n="${r.n}">
       <button class="set-n${st.cedimento ? ' ced' : ''}" aria-label="Dettagli serie ${r.n}">${label}</button>
       <div class="ctl" data-f="carico"><button class="qb" data-d="-1" aria-label="Meno carico">−</button><input class="qv" inputmode="decimal" enterkeyhint="done" value="${fmtN(st.carico)}" aria-label="Carico"><button class="qb" data-d="1" aria-label="Più carico">+</button></div>
       <div class="ctl" data-f="rip"><button class="qb" data-d="-1" aria-label="Meno ripetizioni">−</button><input class="qv" inputmode="numeric" enterkeyhint="done" value="${Math.round(st.rip)}" aria-label="Ripetizioni"><button class="qb" data-d="1" aria-label="Più ripetizioni">+</button></div>
       <button class="check" aria-label="${r.done ? 'Togli la serie' : 'Registra la serie'}">✓</button>
-      ${tag ? `<div class="tag">${esc(tag)}</div>` : ''}
+      <div class="tag${tag || hint ? '' : ' vuoto'}"><span class="tg">${esc(tag)}</span><span class="sep"${tag && hint ? '' : ' hidden'}> · </span><span class="rec-hint">${hint}</span></div>
     </div>`;
   };
   return `<div class="card ex" data-slot="${s.slot}">
@@ -817,8 +862,20 @@ function bindWorkout() {
     if (pb) pb.onclick = () => openPlates(s);
     const bw = $('.bw-line', card);
     const refreshPlates = () => {
-      if (pb) pb.innerHTML = platesLine(s, rowsOf(s));
-      if (bw) bw.innerHTML = bwLine(s, rowsOf(s));
+      const rr = rowsOf(s);
+      if (pb) pb.innerHTML = platesLine(s, rr);
+      if (bw) bw.innerHTML = bwLine(s, rr);
+      // record a quelle rip: cambia col carico e con le ripetizioni
+      $$('.set', card).forEach(el => {
+        const r = rr.find(x => String(x.n) === el.dataset.n);
+        const tagEl = $('.tag', el);
+        if (!r || !tagEl) return;
+        const h = recHint(s, r);
+        const tg = $('.tg', tagEl).textContent;
+        $('.rec-hint', tagEl).innerHTML = h;
+        $('.sep', tagEl).hidden = !(tg && h);
+        tagEl.classList.toggle('vuoto', !tg && !h);
+      });
     };
     $('[data-act="addset"]', card).onclick = () => {
       state.cur.extraRows[s.slot] = (state.cur.extraRows[s.slot] || 0) + 1;
@@ -843,7 +900,7 @@ function bindWorkout() {
             input.value = f === 'carico' ? fmtN(v) : String(Math.round(v));
             setField(s, row, { [f]: f === 'carico' ? v : Math.round(v) });
             if (row.done) markPending(el, row);
-            if (f === 'carico') refreshPlates();
+            refreshPlates();
           };
         });
         // toccando il campo il valore si seleziona, così scrivendo lo sostituisci
@@ -854,7 +911,7 @@ function bindWorkout() {
           input.value = f === 'carico' ? fmtN(v) : String(v);
           setField(s, row, { [f]: v });
           if (row.done) markPending(el, row);
-          if (f === 'carico') refreshPlates();
+          refreshPlates();
         });
       });
     });
@@ -2012,6 +2069,7 @@ function drawExerciseHistory(nome, variante, setVariante) {
     </div>
     <div class="chart-title">1RM stimato per allenamento (kg)</div>
     <div class="chart" id="ehChart"></div>
+    ${repRecordsHtml(rows)}
     <div class="sec-label">${rows.length} ${rows.length === 1 ? 'allenamento' : 'allenamenti'}</div>
     <div class="card list eh-list">${rows.map(r => `<button class="li sess" data-s="${esc(r.sessione)}">
         <span class="nm"><b>${esc(prettyDate(r.data))} · ${esc(r.giorno || 'libero')}</b><small>${esc(setsTxt(r.serie))}</small></span>
@@ -2025,6 +2083,26 @@ function drawExerciseHistory(nome, variante, setVariante) {
   rows.forEach(r => { if (r.top && (!perGiorno[r.data] || r.top.e1rm > perGiorno[r.data].top.e1rm)) perGiorno[r.data] = r; });
   const pts = Object.values(perGiorno).sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
   drawChart($('#ehChart', box), pts, variante ? 'var(--mono)' : 'var(--bi)', recE);
+}
+
+/**
+ * Record per ripetizioni dello storico: per ogni numero di rip che hai fatto, il carico più alto sollevato
+ * per almeno tante rip (se viene da una serie con più rip lo dice).
+ */
+function repRecordsHtml(rows) {
+  const per = {};
+  rows.forEach(r => {
+    const p = perRipDi(r.serie, r.data);
+    Object.keys(p).forEach(k => { if (!per[k] || p[k].carico > per[k].carico) per[k] = p[k]; });
+  });
+  const rips = Object.keys(per).map(Number).sort((a, b) => a - b);
+  if (!rips.length) return '';
+  return `<div class="sec-label">Record per ripetizioni</div>
+    <div class="sum-list rm-list">${rips.map(R => {
+      const b = rmDa(per, R);
+      return `<div class="sum-row"><span class="rm-r">${R} rip</span><span class="nm"><b>${fmtN(b.carico)} kg</b>
+        <small>${b.rip > R ? `fatto × ${b.rip} · ` : ''}${esc(prettyDate(b.data))}</small></span></div>`;
+    }).join('')}</div>`;
 }
 
 /** Valori "tondi" per la griglia: passo 1, 2, 2,5 o 5 per una potenza di 10. */
@@ -2135,19 +2213,25 @@ function buildSummary(cur, sets, fine) {
     if (!g) { g = { k, nome: s.esercizio, mono: Boolean(s.mono), serie: [] }; gruppi.push(g); }
     g.serie.push(s);
   });
-  const recOf = k => {
-    if (cur.record && cur.record[k]) return cur.record[k];
-    const r = (boot().record || {})[k];
-    return r && r.sessione !== cur.id && r.maxSessione !== cur.id ? r : null;
-  };
   const esercizi = gruppi.map(g => {
     const top = topOf(g.serie), max = maxOf(g.serie);
-    let last = cur.ultime[g.k] || boot().ultime[g.k];
+    let last = cur.ultime[g.k] || ultimaDi(g.k, cur.programma, cur.id);
     if (last && last.sessione === cur.id) last = null;
-    const rec = recOf(g.k);
+    const rec = recordDi(cur, g.k);
     const records = [];
     if (rec && top && top.e1rm > rec.e1rm) records.push({ cosa: '1RM stimato', nuovo: top.e1rm, prima: rec.e1rm, come: `${fmtN(top.carico)} × ${top.rip}` });
-    if (rec && max && max.carico > rec.maxCarico) records.push({ cosa: 'Carico massimo', nuovo: max.carico, prima: rec.maxCarico, come: `× ${max.rip}` });
+    const recMax = rec && max && max.carico > rec.maxCarico;
+    if (recMax) records.push({ cosa: 'Carico massimo', nuovo: max.carico, prima: rec.maxCarico, come: `× ${max.rip}` });
+    // record a quelle ripetizioni (non ripetuto se è già il carico massimo di sempre)
+    let rr = null;
+    if (rec && !recMax) {
+      g.serie.filter(x => x.tipo !== 'riscaldamento' && x.rip > 0).forEach(x => {
+        const prima = rmDa(rec.perRip, x.rip, cur.id);
+        if (!prima || tot(x) <= prima.carico) return;
+        if (!rr || tot(x) > rr.nuovo || (tot(x) === rr.nuovo && x.rip > rr.rip)) rr = { rip: x.rip, nuovo: tot(x), prima: prima.carico };
+      });
+    }
+    if (rr) records.push({ cosa: `Record a ${rr.rip} rip`, nuovo: rr.nuovo, prima: rr.prima, come: `${fmtN(rr.nuovo)} × ${rr.rip}` });
     return { nome: g.nome, mono: g.mono, top, lastTop: last ? topOf(last.serie) : null, partenza: Boolean(last && last.partenza), records, txt: setsTxt(g.serie) };
   });
   const prev = (state.recent || [])
@@ -2232,6 +2316,22 @@ function platesLine(s, rows) {
   const r = nextRow(rows);
   if (!r) return '';
   return `<span>Dischi per lato</span><b>${esc(platesTxt(platesFor(r.set.carico, barOf(s.nome))))}</b>`;
+}
+
+/**
+ * Riferimento sotto una serie: il record a quelle ripetizioni (carico più alto per almeno tante rip).
+ * Da fare: "record a 8 rip: 85 kg", o "nuovo record a 8 rip" se il carico scelto lo supera. Fatta: solo se l'ha battuto.
+ */
+function recHint(s, r) {
+  const st = r.set;
+  const R = Math.round(st.rip);
+  if (st.tipo === 'riscaldamento' || !(R > 0)) return '';
+  const rec = recordDi(state.cur, vk(s.nome, s.mono));
+  const rm = rec && rmDa(rec.perRip, R, state.cur && state.cur.id);
+  if (!rm) return '';
+  const t = r.done ? tot(r.done) : rq((Number(st.carico) || 0) + (pcOf(s, st) || 0));
+  if (t > rm.carico) return `<b class="rec-new">${r.done ? '★ ' : ''}nuovo record a ${R} rip</b> (prima ${fmtN(rm.carico)})`;
+  return r.done ? '' : `record a ${R} rip: ${fmtN(rm.carico)} kg`;
 }
 
 /** Corpo libero: peso sollevato della prossima serie (peso corporeo + carico in più). */
