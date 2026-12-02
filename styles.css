@@ -476,6 +476,7 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 }
 .plates-btn span { flex-shrink: 0; }
 .plates-btn b { color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bw-line { cursor: default; }
 .pl-vis { display: flex; align-items: center; gap: 3px; min-height: 130px; padding: 6px 0 2px; }
 .pl-sleeve { width: 54px; height: 10px; border-radius: 3px; background: var(--line); flex-shrink: 0; }
 .pl-end { width: 18px; height: 10px; border-radius: 0 3px 3px 0; background: var(--line); flex-shrink: 0; }
