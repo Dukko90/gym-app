@@ -34,6 +34,7 @@ function tz_() {
 // P (e1RM) e Q (Volume) sono ARRAYFORMULA: non si scrivono.
 // Esercizi a corpo libero (attrezzo "Corpo libero"): G è il peso in più, O il peso corporeo di quel giorno;
 // il peso sollevato è G + O e vale per e1RM, volume e record.
+// Volume = (G + O) × H × 2 se N = sì, altrimenti × Esercizi!N (Fattore volume): vedi volumeDoppio_.
 const L = { DATA: 0, ORA: 1, SESS: 2, GIORNO: 3, ES: 4, N: 5, CARICO: 6, RIP: 7, TIPO: 8, CED: 9, NOTE: 10, ID: 11, ORD: 12, MONO: 13, PC: 14 };
 const TIPI = ['normale', 'drop', 'riscaldamento'];
 
@@ -74,17 +75,52 @@ function progCols_(sheet) { return colonne_(sheet, P_MONO); }
 function chiaveUltime_(nome, mono) { return key_(nome) + (mono ? '|mono' : ''); }
 
 // Esercizi: A Esercizio, B Gruppo (codice), C Gruppo muscolare (formula), D Attrezzo, E Passo (kg),
-// F Monolaterale, G Note, H:K ultima volta e record (formule), L Secondari (codici dei gruppi, contano mezza serie)
+// F Monolaterale, G Note, H:K ultima volta e record (formule), L Secondari (codici dei gruppi, contano mezza serie),
+// M Volume ×2 (sì / no / vuota = di base), N Fattore volume (formula: 2 o 1, la usa la colonna Volume di Log e Archivio)
 const ES_COLS = 11;
 const ES_SEC = 11; // indice della colonna L
-/** Colonne di Esercizi da leggere: con la colonna Secondari (L) se c'è. */
+const ES_DOPPIO = 12; // indice della colonna M
+const ES_DOPPIO_H = 'Volume ×2';
+/** Colonne di Esercizi da leggere: con Secondari (L) e Volume ×2 (M) se ci sono. */
 function esCols_(sheet) {
   if (COLS_.Esercizi === undefined) {
-    COLS_.Esercizi = sheet.getMaxColumns() > ES_SEC && String(sheet.getRange(1, ES_SEC + 1).getValue()).trim() === 'Secondari'
-      ? ES_SEC + 1 : ES_COLS;
+    const h = sheet.getRange(1, 1, 1, Math.min(sheet.getMaxColumns(), ES_DOPPIO + 1)).getValues()[0]
+      .map(x => String(x || '').trim());
+    COLS_.Esercizi = h[ES_DOPPIO] === ES_DOPPIO_H ? ES_DOPPIO + 1 : h[ES_SEC] === 'Secondari' ? ES_SEC + 1 : ES_COLS;
   }
   return COLS_.Esercizi;
 }
+
+/*
+ * Volume di una serie = peso sollevato × rip × fattore. Il fattore è 2 (contano entrambi i lati) per:
+ * le serie monolaterali; gli esercizi con i manubri (di base); gli esercizi a lateralità vincolata con
+ * Volume ×2 = sì (es. Kroc Row, Kneeling SA Pulldown). Volume ×2 = no toglie il raddoppio a un esercizio
+ * con i manubri (es. un manubrio solo a due mani). Per gli esercizi svincolati conta solo l'attrezzo.
+ */
+const MANUBRI = 'manubri';
+/** Colonna M: true (sì), false (no) o null (vuota: decide l'attrezzo). */
+function doppio_(v) {
+  if (v === true || v === false) return v;
+  const t = String(v === undefined || v === null ? '' : v).trim().toLowerCase();
+  return !t ? null : t === 'no' ? false : si_(t) ? true : null;
+}
+/** Le serie a due lati di questo esercizio contano doppio nel volume? */
+function volumeDoppio_(monoBi, attrezzo, scelta) {
+  const man = key_(attrezzo) === MANUBRI;
+  return monoBi || scelta === null || scelta === undefined ? man : Boolean(scelta);
+}
+/** Esercizi le cui serie (a due lati) contano doppio nel volume: { chiave: true }. */
+function doppiVolume_() {
+  const s = sheet_(SH.ESERCIZI);
+  const last = lastRow_(s);
+  const out = {};
+  if (last < 2) return out;
+  s.getRange(2, 1, last - 1, esCols_(s)).getValues().forEach(r => {
+    if (String(r[0]).trim() && volumeDoppio_(si_(r[5]), r[3], doppio_(r[ES_DOPPIO]))) out[key_(r[0])] = true;
+  });
+  return out;
+}
+function fattoreVolume_(s, doppi) { return s.mono || doppi[key_(s.esercizio)] ? 2 : 1; }
 /** "Tr, FD" o ['Tr', 'FD'] → ['Tr', 'FD'] (senza doppioni e vuoti). */
 function codici_(v) {
   const list = Array.isArray(v) ? v : String(v || '').split(/[,;\s]+/);
@@ -456,6 +492,7 @@ function esercizioDaRiga_(r, imp) {
     monoBi: si_(r[5]), // colonna F "Mono/bi": si fa sia a due lati sia a uno (selettore Bilaterale | Monolaterale)
     note: String(r[6] || '').trim(),
     secondari: codici_(r[ES_SEC]), // colonna L: gruppi lavorati in parte (mezza serie)
+    volumeDoppio: doppio_(r[ES_DOPPIO]), // colonna M: true / false / null (= di base, sì con i manubri)
     ultimaData: cellDate_(r[7]), // dalla formula H (Log + Archivio)
   };
 }
@@ -942,15 +979,15 @@ function session_(id) {
   return { session: ses, serie: serie };
 }
 
-/** Riepilogo di un gruppo di serie (le serie di riscaldamento non contano). */
-function riepilogo_(serie) {
+/** Riepilogo di un gruppo di serie (le serie di riscaldamento non contano). doppi = doppiVolume_(). */
+function riepilogo_(serie, doppi) {
   const valide = serie.filter(s => s.tipo !== 'riscaldamento');
   const esercizi = [];
   valide.forEach(s => { if (esercizi.indexOf(s.esercizio) < 0) esercizi.push(s.esercizio); });
   return {
     serie: valide.length,
     esercizi: esercizi,
-    volume: Math.round(valide.reduce((t, s) => t + tot_(s) * s.rip, 0)),
+    volume: Math.round(valide.reduce((t, s) => t + tot_(s) * s.rip * fattoreVolume_(s, doppi || {}), 0)),
   };
 }
 
@@ -967,9 +1004,10 @@ function sessions_(limit, offset) {
   });
   raccogli(logRows_().rows);
   if (page.some(s => !bySess[s.id])) raccogli(archivioRows_().rows);
+  const doppi = doppiVolume_();
   return {
     totale: all.length,
-    sessioni: page.map(s => Object.assign({}, s, riepilogo_(bySess[s.id] || []))),
+    sessioni: page.map(s => Object.assign({}, s, riepilogo_(bySess[s.id] || [], doppi))),
   };
 }
 
@@ -1205,12 +1243,13 @@ function ultimoBackup_() {
 /* ------------------------------------------------------------------ */
 
 /**
- * Crea o modifica un esercizio: { nome, gruppo, attrezzo, passo, monoBi, note, nuovo }.
+ * Crea o modifica un esercizio: { nome, gruppo, attrezzo, passo, monoBi, note, secondari, volumeDoppio, nuovo }.
+ * volumeDoppio: true / false / null (null = di base: doppio con i manubri), colonna M.
  * (monolaterale è il vecchio nome di monoBi: stessa colonna F, vale ancora.)
  * Con nuovo = true rifiuta un nome già usato (senza, un nome esistente viene aggiornato).
  * Con vecchioNome diverso da nome lo rinomina anche in Programma, Log e Archivio
  * (le serie registrate tengono i loro valori). I campi non mandati restano com'erano.
- * Scrive solo A:B e D:G: C e H:K sono formule.
+ * Scrive solo A:B, D:G, L e M: C, H:K e N sono formule.
  */
 function saveExercise_(vecchioNome, e) {
   const imp = impostazioni_();
@@ -1219,7 +1258,7 @@ function saveExercise_(vecchioNome, e) {
   const cur = es.byKey[key_(vecchioNome || nome)] || null;
   if (cur && key_(nome) !== key_(cur.nome) && es.byKey[key_(nome)]) throw new Error('Esiste già un esercizio chiamato ' + nome);
   if (cur && e.nuovo && !vecchioNome) throw new Error('Esiste già un esercizio chiamato ' + cur.nome);
-  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '', secondari: [] };
+  const prev = cur || { gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '', secondari: [], volumeDoppio: null };
   const mb = e.monoBi !== undefined ? e.monoBi : e.monolaterale;
   const v = {
     gruppo: e.gruppo !== undefined ? String(e.gruppo || '').trim() : prev.gruppo,
@@ -1228,6 +1267,7 @@ function saveExercise_(vecchioNome, e) {
     monoBi: mb !== undefined ? si_(mb) : prev.monoBi,
     note: e.note !== undefined ? String(e.note || '').trim() : prev.note,
     secondari: e.secondari !== undefined ? codici_(e.secondari) : prev.secondari || [],
+    volumeDoppio: e.volumeDoppio !== undefined ? doppio_(e.volumeDoppio) : prev.volumeDoppio === undefined ? null : prev.volumeDoppio,
   };
   if (v.passo !== null && v.passo <= 0) v.passo = null;
   const s = es.sheet;
@@ -1241,12 +1281,13 @@ function saveExercise_(vecchioNome, e) {
   s.getRange(rowNum, 1, 1, 2).setValues([[txt_(nome), txt_(v.gruppo)]]);
   s.getRange(rowNum, 4, 1, 4).setValues([[txt_(v.attrezzo), v.passo === null ? '' : v.passo, v.monoBi ? 'sì' : '', txt_(v.note)]]);
   if (esCols_(s) > ES_SEC) s.getRange(rowNum, ES_SEC + 1).setValue(txt_(v.secondari.join(', ')));
+  if (esCols_(s) > ES_DOPPIO) s.getRange(rowNum, ES_DOPPIO + 1).setValue(v.volumeDoppio === null ? '' : v.volumeDoppio ? 'sì' : 'no');
   if (cur && nome !== cur.nome) rinomina_(cur.nome, nome);
   // diventato (o non più) a corpo libero: riempio (o tolgo) il peso corporeo delle serie già registrate
   const eraCl = Boolean(cur) && key_(cur.attrezzo) === CORPO_LIBERO;
   const ora = key_(v.attrezzo) === CORPO_LIBERO;
   if (cur && eraCl !== ora) pesoSerie_(nome, ora, imp);
-  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : '', '', '', '', v.secondari], imp);
+  const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : '', '', '', '', v.secondari, v.volumeDoppio], imp);
   out.ultimaData = cur ? cur.ultimaData : '';
   return out;
 }
