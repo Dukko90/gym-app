@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-02.2';
+const APP_VERSION = '2026-12-03.1';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -149,6 +149,19 @@ function tot(x) { return rq((Number(x.carico) || 0) + (Number(x.pc) || 0)); }
 function pcOf(s, set) { return set.pc > 0 ? set.pc : isCL(s.nome) ? pesoCorporeo() : null; }
 /** Esercizio che si fa sia a due lati sia a uno: solo lui ha il selettore Bilaterale | Monolaterale. */
 function monoBi(nome) { const e = exOf(nome); return Boolean(e && e.monoBi); }
+/*
+ * Volume di una serie = peso sollevato × rip × fattore. Il fattore è 2 (contano entrambi i lati) per le serie
+ * monolaterali e per le serie degli esercizi a volume doppio: di base quelli con i manubri; un esercizio a
+ * lateralità vincolata può sceglierlo (volumeDoppio: true / false, null = di base). Come lo script.
+ */
+function volDoppioDef(attrezzo) { return norm(attrezzo) === 'manubri'; }
+function volDoppio(e) {
+  if (!e) return false;
+  return e.monoBi || e.volumeDoppio === null || e.volumeDoppio === undefined ? volDoppioDef(e.attrezzo) : Boolean(e.volumeDoppio);
+}
+function volSerie(s) { return tot(s) * s.rip * (s.mono || volDoppio(exOf(s.esercizio)) ? 2 : 1); }
+/** Volume di un gruppo di serie già senza riscaldamento, arrotondato al kg. */
+function volumeOf(valide) { return Math.round(valide.reduce((t, s) => t + volSerie(s), 0)); }
 /** Variante con cui parte quando lo aggiungi a un giorno o per oggi: l'ultima che hai fatto, altrimenti bilaterale. */
 function monoDef(nome) {
   if (!monoBi(nome)) return false;
@@ -1206,10 +1219,10 @@ function validName(nome, old = null) {
 
 /** Nuovo esercizio: subito sul telefono, poi nel foglio. */
 function addExerciseLocal(f) {
-  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monoBi: Boolean(f.monoBi), note: f.note || '', secondari: f.secondari || [], ultimaData: '' });
+  const e = fillExercise({ nome: f.nome, gruppo: f.gruppo || '', attrezzo: f.attrezzo || '', passoProprio: f.passoProprio || null, monoBi: Boolean(f.monoBi), note: f.note || '', secondari: f.secondari || [], volumeDoppio: f.volumeDoppio === undefined ? null : f.volumeDoppio, ultimaData: '' });
   boot().esercizi.push(e);
   saveBoot();
-  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, note: e.note, secondari: e.secondari, nuovo: true } });
+  queue({ type: 'exercise', esercizio: { nome: e.nome, gruppo: e.gruppo, attrezzo: e.attrezzo, passo: e.passoProprio, monoBi: e.monoBi, note: e.note, secondari: e.secondari, volumeDoppio: e.volumeDoppio, nuovo: true } });
   flush();
   return e;
 }
@@ -1281,6 +1294,11 @@ function renderDbExList() {
   $$('#dbList .db-item').forEach(el => { el.onclick = () => openExerciseEdit(exOf(el.dataset.n)); });
 }
 
+function volTxt(on, base) {
+  return (on ? 'Conta doppio: ogni serie vale carico × rip × 2, perché lavorano entrambi i lati (come Kroc Row o due manubri).'
+    : 'Conta una volta: ogni serie vale carico × rip.') + (base ? ' È il valore di base per questo attrezzo.' : '');
+}
+
 function latTxt(on) {
   return on
     ? 'Si può fare a due lati o a un lato solo. Nel programma scegli Bilaterale o Monolaterale per ogni giorno: ultima volta e record restano separati.'
@@ -1290,7 +1308,7 @@ function latTxt(on) {
 /** Scheda di un esercizio: nuovo (ex = null) o da modificare. */
 function openExerciseEdit(ex, pre = {}) {
   const b = boot();
-  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '', secondari: [] };
+  const e = ex || { nome: pre.nome || '', gruppo: '', attrezzo: '', passoProprio: null, monoBi: false, note: '', secondari: [], volumeDoppio: null };
   const mb0 = ex ? monoBi(ex.nome) : false;
   const usi = ex ? usageOf(ex.nome) : [];
   const attrezzi = (b.attrezzi || []).map(a => a.nome);
@@ -1320,6 +1338,10 @@ function openExerciseEdit(ex, pre = {}) {
       <div class="opt-row"><button class="toggle lat${mb0 ? ' on' : ''}" id="eeMonoBi">${mb0 ? 'Svincolata' : 'Vincolata'}</button></div>
       <span class="muted small" id="eeLatTxt">${latTxt(mb0)}</span>
     </div>
+    <div class="field" id="eeVolBox"${mb0 ? ' hidden' : ''}>Volume
+      <div class="opt-row"><button class="toggle lat" id="eeVol"></button></div>
+      <span class="muted small" id="eeVolTxt"></span>
+    </div>
     ${ex ? '<div id="eeStats"></div>' : ''}
     <label class="field">Note
       <input id="eeNote" type="text" autocomplete="off" value="${esc(e.note || '')}">
@@ -1337,12 +1359,27 @@ function openExerciseEdit(ex, pre = {}) {
     secOn();
     let variante = ex ? monoDef(ex.nome) : false;
     const stats = () => { if (ex) drawExStats(ex.nome, mbBtn.classList.contains('on'), variante, v => { variante = v; stats(); }); };
-    mbBtn.onclick = () => { const on = mbBtn.classList.toggle('on'); mbBtn.textContent = on ? 'Svincolata' : 'Vincolata'; $('#eeLatTxt', body).textContent = latTxt(on); stats(); };
+    // volume doppio (solo lateralità vincolata): null = di base (doppio con i manubri), true / false = scelto
+    let volScelta = e.volumeDoppio === true || e.volumeDoppio === false ? e.volumeDoppio : null;
+    const volBtn = $('#eeVol', body);
+    const volDraw = () => {
+      const base = volDoppioDef($('#eeAttr', body).value);
+      if (volScelta === base) volScelta = null;
+      const on = volScelta === null ? base : volScelta;
+      volBtn.classList.toggle('on', on);
+      volBtn.textContent = on ? 'Doppio' : 'Singolo';
+      $('#eeVolTxt', body).textContent = volTxt(on, volScelta === null);
+      $('#eeVolBox', body).hidden = mbBtn.classList.contains('on');
+    };
+    volBtn.onclick = () => { volScelta = !volBtn.classList.contains('on'); volDraw(); };
+    volDraw();
+    mbBtn.onclick = () => { const on = mbBtn.classList.toggle('on'); mbBtn.textContent = on ? 'Svincolata' : 'Vincolata'; $('#eeLatTxt', body).textContent = latTxt(on); volDraw(); stats(); };
     stats();
     if (ex) loadHist(ex.nome).then(stats);
     $('#eeAttr', body).onchange = () => {
       const d = passoAttrezzo($('#eeAttr', body).value);
       $('#eePasso', body).placeholder = d ? 'predefinito dell\'attrezzo: ' + fmtN(d) : 'predefinito: ' + fmtN(PASSO_DEF);
+      volDraw();
     };
     selectOnFocus($('#eePasso', body));
     $('#eeSave', body).onclick = () => {
@@ -1354,6 +1391,7 @@ function openExerciseEdit(ex, pre = {}) {
         passoProprio: passo > 0 ? rq(passo) : null, monoBi: mbBtn.classList.contains('on'), note: $('#eeNote', body).value.trim(),
         secondari: $$('#eeSec .chip.on', body).map(c => c.dataset.c),
       };
+      f.volumeDoppio = f.monoBi ? null : volScelta;
       if (!ex) {
         addExerciseLocal(f);
         toast('Esercizio creato');
@@ -1363,7 +1401,7 @@ function openExerciseEdit(ex, pre = {}) {
         fillExercise(ex);
         if (old !== nome) renameLocal(old, nome);
         saveBoot();
-        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, note: f.note, secondari: f.secondari } });
+        queue({ type: 'exercise', vecchioNome: old, esercizio: { nome, gruppo: f.gruppo, attrezzo: f.attrezzo, passo: f.passoProprio, monoBi: f.monoBi, note: f.note, secondari: f.secondari, volumeDoppio: f.volumeDoppio } });
         flush();
         toast('Esercizio salvato');
       }
@@ -1832,7 +1870,7 @@ async function openSessionDetail(id) {
 
 function sessionSummary(serie) {
   const valide = serie.filter(s => s.tipo !== 'riscaldamento');
-  return { serie: valide.length, volume: Math.round(valide.reduce((t, s) => t + tot(s) * s.rip, 0)) };
+  return { serie: valide.length, volume: volumeOf(valide) };
 }
 
 function drawSessionDetail(id) {
@@ -2028,7 +2066,7 @@ function variantSessions(sessioni, mono) {
     out.push({
       sessione: x.sessione, data: x.data, giorno: x.giorno, serie,
       top, maxCarico: valide.reduce((m, s) => Math.max(m, tot(s)), 0),
-      volume: Math.round(valide.reduce((t, s) => t + tot(s) * s.rip, 0)),
+      volume: volumeOf(valide),
     });
   });
   return out.sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
