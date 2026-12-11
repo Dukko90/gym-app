@@ -109,7 +109,7 @@ Si cambiano in un repository e si ricopiano negli altri con `strumenti/comune.sh
 ## Scheda Giorni (il collegamento con Turboanalisi)
 
 - Lo script tiene aggiornata la scheda **Giorni**: a ogni serie registrata, corretta o eliminata e a ogni fine allenamento ricalcola quel giorno; ogni mattina la ricostruisce per intero (così prende anche le modifiche fatte a mano nel Log). Se cambi attrezzo, lateralità o *Volume ×2* di un esercizio, la ricostruisce subito.
-- Le regole della palestra restano qui: serie allenanti senza riscaldamento, volume come la colonna Volume (peso corporeo a corpo libero, doppio con manubri e monolaterali), minuti da Inizio a Fine (senza fine, fino all'ultima serie). Il giorno è quello di inizio dell'allenamento e, come nelle altre app, **cambia alle 5 del mattino**: un allenamento iniziato all'una di notte conta per il giorno prima.
+- Le regole della palestra restano qui: serie allenanti senza riscaldamento, volume come la colonna Volume (peso corporeo a corpo libero, doppio con manubri e monolaterali), minuti da Inizio a Fine (senza fine, fino all'ultima serie). Il giorno è quello in cui inizia l'allenamento e, come nelle altre app, **cambia alle 5 del mattino**: lo decide l'app quando inizi (all'una di notte è ancora il giorno prima) e lo script lo usa così com'è.
 - Turboanalisi legge solo Giorni, cercando le colonne per nome: i nomi delle colonne non vanno cambiati.
 
 ## Test

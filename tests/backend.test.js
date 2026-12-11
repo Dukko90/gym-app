@@ -92,8 +92,8 @@ const giorni = x => Object.fromEntries(righe(x.sh('Giorni')).map(r => [x.ctx.cel
     assert.deepStrictEqual(giorni(x)['2026-12-11'].slice(0, 3), [1, 2, 800 + 200]);
   });
 
-  prova('allenamento iniziato all\'una di notte: conta per il giorno prima', () => {
-    x.call({ action: 'addSets', sets: [serie('f', 's3', '2026-12-12', '01:00', 'Panca', 1, 60, 5)] });
+  prova('allenamento iniziato all\'una di notte: conta per il giorno che manda l\'app (quello prima)', () => {
+    x.call({ action: 'addSets', sets: [serie('f', 's3', '2026-12-11', '01:00', 'Panca', 1, 60, 5)] });
     const g = giorni(x);
     assert.ok(!g['2026-12-12']);
     assert.deepStrictEqual(g['2026-12-11'].slice(0, 3), [2, 3, 1300]);

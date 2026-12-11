@@ -12,7 +12,7 @@ const store = creaStore('gt:');
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-11.2';
+const APP_VERSION = '2026-12-11.3';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -59,7 +59,9 @@ const state = {
 /* Utilità                                                             */
 /* ------------------------------------------------------------------ */
 
-function todayStr() { return dateStr(new Date()); }
+/** Il giorno cambia alle 5 del mattino, come in Nutrition e Turboanalisi: un allenamento iniziato all'una di notte è del giorno prima. */
+const INIZIO_GIORNO_H = 5;
+function todayStr() { return dateStr(new Date(Date.now() - INIZIO_GIORNO_H * 3600e3)); }
 function nowTime() { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 function norm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim(); }
 function uid() { return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2); }

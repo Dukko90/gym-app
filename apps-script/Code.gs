@@ -1046,22 +1046,10 @@ function oggi_(now) {
   return fmtDate_(h < INIZIO_GIORNO_H ? new Date(now.getTime() - 864e5) : now);
 }
 
-/** yyyy-MM-dd spostato di n giorni. */
-function piuGiorni_(k, n) {
-  const d = parseDate_(k);
-  return fmtDate_(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n));
-}
-
 /** Minuti dalla mezzanotte di un'ora "HH:mm", oppure null. */
 function minutiOra_(t) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || ''));
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
-}
-
-/** Giorno di un allenamento dalla data e dall'ora di inizio (prima delle 5 = giorno prima). */
-function giornoDi_(data, ora) {
-  const t = minutiOra_(ora);
-  return t !== null && t < INIZIO_GIORNO_H * 60 ? piuGiorni_(data, -1) : data;
 }
 
 /**
@@ -1079,7 +1067,8 @@ function totaliGiorni_(rows, sessioni, doppi) {
     const s = rowToSet_(r);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(s.data)) return;
     const x = ses[s.sessione];
-    const k = x && x.data ? giornoDi_(x.data, x.inizio) : giornoDi_(s.data, s.ora);
+    // il giorno lo decide l'app all'inizio dell'allenamento (prima delle 5 è ancora il giorno prima)
+    const k = (x && x.data) || s.data;
     const g = per[k] || (per[k] = { sess: {}, serie: 0, volume: 0 });
     const id = s.sessione || 'senza-' + s.data;
     g.sess[id] = true;
@@ -1128,13 +1117,12 @@ function aggiornaGiorni_(dates) {
   (dates || []).forEach(k => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(k || ''))) return;
     keys[k] = true;
-    keys[piuGiorni_(k, -1)] = true;
   });
   const list = Object.keys(keys).sort();
   if (!list.length) return;
   if (!ss_().getSheetByName(GIORNI.NOME)) { ricostruisciGiorni_(); return; }
   const want = {};
-  list.forEach(k => { want[k] = true; want[piuGiorni_(k, 1)] = true; });
+  list.forEach(k => { want[k] = true; });
   let rows = logRows_().rows;
   if (list[0].slice(0, 7) < primoMeseAperto_(new Date())) rows = archivioRows_().rows.concat(rows); // mese già condensato
   rows = rows.filter(r => want[cellDate_(r[L.DATA])]);

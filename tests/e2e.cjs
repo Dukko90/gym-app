@@ -10,7 +10,8 @@ const SHOTS = process.argv[2] || '';
 
 /* ---------- dati simulati: tre settimane di allenamenti ---------- */
 const iso = dt => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-const giorno = k => { const x = new Date(); x.setDate(x.getDate() - k); return iso(x); };
+// giorno k giorni fa, con il giorno che cambia alle 5 come nell'app
+const giorno = k => { const x = new Date(Date.now() - 5 * 3600e3); x.setDate(x.getDate() - k); return iso(x); };
 const HEAD = ['Data', 'Ora', 'Sessione', 'Giorno', 'Esercizio', 'Serie n°', 'Carico (kg)', 'Rip', 'Tipo', 'Cedimento', 'Note',
   'ID', 'Ordine', 'Monolaterale', 'Peso corporeo (kg)', 'e1RM (kg)', 'Volume (kg)'];
 const log = [HEAD];
@@ -119,6 +120,27 @@ const giorniFoglio = () => Object.fromEntries(righe(sh('Giorni')).map(r => [gs.c
     await shot('impostazioni');
     if (scheme === 'light') ok('Storico, Database e Impostazioni si aprono');
     errori.push(...page.errori);
+  }
+  // all'una e mezza di notte l'allenamento nuovo è ancora del giorno prima
+  {
+    const page = await app.pagina('light');
+    const [a, m, g] = giorno(-1).split('-').map(Number);
+    await page.clock.setFixedTime(new Date(a, m - 1, g, 1, 30));
+    await page.goto(app.base);
+    await page.evaluate(([u]) => localStorage.setItem('gt:cfg', JSON.stringify({ url: u, token: 'segreto' })), [app.SCRIPT_URL]);
+    await page.reload();
+    await page.waitForSelector('#workout .day[data-g="Push"]');
+    const prima = righe(sh('Log')).filter(r => gs.cellDate_(r[0]) === giorno(0)).length;
+    await page.click('#workout .day[data-g="Push"]');
+    await page.waitForSelector('#workout .card.ex .set');
+    await page.click('#workout .card.ex .set[data-n="1"] .check');
+    await page.waitForFunction(() => !document.querySelector('#syncDot').classList.contains('pending'), null, { timeout: 15000 });
+    await page.waitForTimeout(300);
+    assert.strictEqual(righe(sh('Log')).filter(r => gs.cellDate_(r[0]) === giorno(0)).length, prima + 1);
+    assert.strictEqual(righe(sh('Log')).filter(r => gs.cellDate_(r[0]) === giorno(-1)).length, 0);
+    ok('alle 01:30 l\'allenamento nuovo va al giorno prima (il giorno cambia alle 5)');
+    errori.push(...page.errori);
+    await page.context().close();
   }
   assert.deepStrictEqual(errori, []);
   ok('nessun errore JavaScript');
