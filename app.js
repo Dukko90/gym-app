@@ -12,7 +12,7 @@ const store = creaStore('gt:');
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-11.3';
+const APP_VERSION = '2026-12-11.4';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -65,10 +65,12 @@ function todayStr() { return dateStr(new Date(Date.now() - INIZIO_GIORNO_H * 360
 function nowTime() { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 function norm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim(); }
 function uid() { return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2); }
-/** Numero senza decimali inutili: 42,5 · 7 · 1,25. */
-function fmtN(n) { return (Number(n) || 0).toLocaleString('it-IT', { maximumFractionDigits: 2 }); }
-/** Numero scritto dall'utente, anche con la virgola. */
-function numIn(v) { const n = Number(String(v ?? '').trim().replace(',', '.')); return isFinite(n) ? n : 0; }
+/** Numeri sempre col punto decimale e la virgola delle migliaia; le date restano in italiano. */
+const NUM_LOCALE = 'en-US';
+/** Numero senza decimali inutili: 42.5 · 7 · 1.25 · 1,200. */
+function fmtN(n) { return (Number(n) || 0).toLocaleString(NUM_LOCALE, { maximumFractionDigits: 2 }); }
+/** Numero scritto dall'utente: punto decimale e virgole delle migliaia (1,250.5); una virgola da sola vale come decimale (tastiere italiane). */
+function numIn(v) { const n = Number((s => /^-?\d{1,3}(,\d{3})+(\.\d*)?$/.test(s) ? s.replace(/,/g, '') : s.replace(',', '.'))(String(v ?? '').trim())); return isFinite(n) ? n : 0; }
 function rq(n) { return Math.round((n || 0) * 100) / 100; }
 function fmtSec(s) { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${pad(s % 60)}`; }
 /** Data relativa breve: oggi, ieri, 3 g fa, 27 nov. */
@@ -1703,12 +1705,12 @@ const histCache = {}; // norm(nome) → sessioni dell'esercizio (risposta di his
 
 /** 1RM stimato (Epley), come la colonna O del Log. */
 function e1rm(carico, rip) { return rip > 0 && carico > 0 ? Math.round(carico * (1 + rip / 30) * 10) / 10 : 0; }
-/** "42,5 × 10/10/9*": il carico (a corpo libero col peso corporeo) si ripete solo quando cambia. */
+/** "42.5 × 10/10/9*": il carico (a corpo libero col peso corporeo) si ripete solo quando cambia. */
 function setsTxt(serie) {
   return serie.filter(x => x.tipo !== 'riscaldamento')
     .map((x, i, a) => (i === 0 || tot(x) !== tot(a[i - 1]) ? fmtN(tot(x)) + ' × ' : '') + x.rip + (x.cedimento ? '*' : '')).join('/');
 }
-/** "99,6 kg (corpo 89,6 + 10)" a corpo libero, altrimenti "42,5 kg". */
+/** "99.6 kg (corpo 89.6 + 10)" a corpo libero, altrimenti "42.5 kg". */
 function caricoTxt(carico, pc) {
   if (!(pc > 0)) return `${fmtN(carico)} kg`;
   const c = Number(carico) || 0;
@@ -2079,7 +2081,7 @@ function repRecordsHtml(rows) {
     }).join('')}</div>`;
 }
 
-/** Valori "tondi" per la griglia: passo 1, 2, 2,5 o 5 per una potenza di 10. */
+/** Valori "tondi" per la griglia: passo 1, 2, 2.5 o 5 per una potenza di 10. */
 function niceStep(raw) {
   const p = Math.pow(10, Math.floor(Math.log10(raw || 1)));
   const f = raw / p;
