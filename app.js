@@ -24,7 +24,7 @@ const store = {
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-03.1';
+const APP_VERSION = '2026-12-11.1';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -196,6 +196,29 @@ function saveBoot() { store.set('boot', state.boot); store.set('bootAt', state.b
 /* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
+
+const pausa = ms => new Promise(r => { setTimeout(r, ms); });
+/** Aspetta che finiscano la lettura dal foglio e l'invio della coda già in corso. */
+async function attendi() { while (state.loading || state.syncing) await pausa(150); }
+
+/**
+ * Pulsante che fa partire un aggiornamento: finché dura mostra una rotella e il testo "testo".
+ * Resta così almeno mezzo secondo, perché si veda anche quando la risposta è immediata; altri tocchi non fanno nulla.
+ */
+async function conRotella(btn, testo, fn) {
+  if (btn.classList.contains('busy')) return;
+  const prima = btn.textContent;
+  btn.classList.add('busy');
+  btn.setAttribute('aria-busy', 'true');
+  btn.textContent = testo;
+  try {
+    await Promise.all([fn(), pausa(500)]);
+  } finally {
+    btn.classList.remove('busy');
+    btn.removeAttribute('aria-busy');
+    btn.textContent = prima;
+  }
+}
 
 function configured() { return Boolean(state.cfg.url && state.cfg.token); }
 
@@ -379,6 +402,15 @@ async function flush() {
 }
 
 /** Rilettura dal foglio rimandata: parte quando la coda è vuota e nessun invio è in corso. */
+/** Pulsante "Sincronizza ora": manda la coda, poi rilegge il foglio. */
+async function rileggi() {
+  if (!configured()) { toast('Prima collega lo script'); return; }
+  await flush();
+  await attendi();
+  await loadBoot(true);
+  await attendi();
+}
+
 function rileggiSeServe() {
   if (!state.bootStale || state.outbox.length || state.syncing || state.loading || !navigator.onLine) return false;
   state.bootStale = false;
@@ -2785,6 +2817,7 @@ async function backupNow() {
   if (!navigator.onLine) { toast('Serve la rete per fare il backup'); return; }
   const btn = $('#backupNow');
   btn.disabled = true;
+  btn.classList.add('busy');
   btn.textContent = 'Backup in corso…';
   try {
     const r = await api('backup');
@@ -2794,12 +2827,38 @@ async function backupNow() {
     toast(/sconosciuta/i.test(err.message) ? 'Serve la nuova versione dello script (Gestisci deployment, Nuova versione)' : 'Backup non riuscito: ' + err.message);
   } finally {
     btn.disabled = false;
+    btn.classList.remove('busy');
     btn.textContent = 'Fai un backup adesso';
     drawBackup();
   }
 }
 
+/*
+ * Collegamento (URL e token): una volta collegati il riquadro resta nascosto, così non si tocca per errore.
+ * Lo apre "Modifica collegamento", in fondo alle Impostazioni; se l'app non è collegata è in cima, già aperto.
+ */
+let cfgAperto = false;
+function drawCfg() {
+  const card = $('#cfgCard'), btn = $('#cfgOpen'), ok = configured();
+  if (!cfgAperto) {
+    if (!ok && card.previousElementSibling) $('#view-settings').prepend(card);
+    if (ok && btn.nextElementSibling !== card) btn.after(card);
+  }
+  card.hidden = ok && !cfgAperto;
+  btn.hidden = !ok;
+  btn.textContent = cfgAperto ? 'Chiudi senza salvare' : '✎ Modifica collegamento';
+}
+function toggleCfg() {
+  cfgAperto = !cfgAperto;
+  $('#cfgUrl').value = state.cfg.url;
+  $('#cfgToken').value = state.cfg.token;
+  $('#cfgStatus').textContent = '';
+  drawCfg();
+  if (cfgAperto) $('#cfgCard').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
 function renderSettings() {
+  drawCfg();
   if (!editing()) {
     $('#cfgUrl').value = state.cfg.url;
     $('#cfgToken').value = state.cfg.token;
@@ -2815,6 +2874,7 @@ function renderSettings() {
 
 function switchView(v) {
   state.view = v;
+  cfgAperto = false;
   $$('.view').forEach(s => { s.hidden = s.id !== 'view-' + v; });
   $$('.tabbar button').forEach(b => b.classList.toggle('on', b.dataset.view === v));
   $('main').scrollTop = 0;
@@ -2851,7 +2911,9 @@ function bind() {
     b.onclick = () => { state.histTab = b.dataset.t; store.set('histTab', state.histTab); $('#histBody').innerHTML = ''; renderHistory(); };
   });
 
-  $('#cfgSave').onclick = async () => {
+  $('#cfgOpen').onclick = toggleCfg;
+  $('#cfgSave').onclick = e => conRotella(e.currentTarget, 'Collego…', async () => {
+    cfgAperto = true; // resta in vista finché il collegamento non riesce
     state.cfg = { url: $('#cfgUrl').value.trim(), token: $('#cfgToken').value.trim() };
     store.set('cfg', state.cfg);
     $('#cfgStatus').textContent = 'Provo il collegamento…';
@@ -2860,11 +2922,12 @@ function bind() {
       $('#cfgStatus').textContent = `Collegato a "${data.sheet}".`;
       await loadBoot(true);
       flush();
+      cfgAperto = false;
+      drawCfg();
     } catch (err) {
       $('#cfgStatus').textContent = 'Errore: ' + err.message;
     }
-  };
-  $('#cfgRefresh').onclick = () => loadBoot(true);
+  });
   $('#setSave').onclick = () => {
     if (!state.boot) { toast('Prima collega lo script'); return; }
     const prog = $('#setProg').value;
@@ -2882,7 +2945,7 @@ function bind() {
     flush();
     toast('Impostazioni salvate');
   };
-  $('#syncNow').onclick = () => { flush(); loadBoot(true); };
+  $('#syncNow').onclick = e => conRotella(e.currentTarget, 'Sincronizzo…', rileggi);
   $('#backupNow').onclick = () => backupNow();
   $('#attrSave').onclick = () => saveAttrezzi();
 

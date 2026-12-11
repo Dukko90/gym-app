@@ -33,7 +33,7 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 ## Sul telefono
 
 1. Apri l'indirizzo con Chrome.
-2. Nella schermata **Impostazioni** incolla URL dello script e token → **Salva e prova**.
+2. Nella schermata **Impostazioni** incolla URL dello script e token → **Salva e prova**. Da lì in poi il riquadro resta nascosto: per cambiarli, **✎ Modifica collegamento** in fondo alle Impostazioni.
 3. Menu del browser → **Aggiungi a schermata Home** / "Installa app".
 
 ## Uso

@@ -568,3 +568,20 @@ main > section { max-width: 560px; margin: 0 auto; padding: 12px 12px 96px; }
 .attr-row:last-child { border-bottom: 0; }
 .attr-row:nth-child(even) { background: var(--zebra); }
 .attr-row .qv { border: 1px solid var(--line); background: var(--card); max-width: none; }
+
+/* Pulsanti che aggiornano: si abbassano al tocco e mostrano una rotella finché lavorano (11/12/2026) */
+.btn { transition: transform .1s ease, filter .1s ease; touch-action: manipulation; }
+.btn:active { transform: scale(.97); filter: brightness(.92); }
+.btn.busy { pointer-events: none; opacity: .75; }
+.btn.busy::before {
+  content: ""; display: inline-block; width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px;
+  border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%;
+  animation: rotella .8s linear infinite;
+}
+@keyframes rotella { to { transform: rotate(360deg); } }
+
+/* Collegamento al foglio nascosto: voce discreta in fondo alle Impostazioni */
+.cfg-open {
+  display: block; margin: 4px auto 12px; padding: 10px 16px; border: 0; background: none;
+  color: var(--muted); font-size: 13px; text-decoration: underline; text-underline-offset: 3px;
+}
