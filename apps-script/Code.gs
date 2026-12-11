@@ -1232,7 +1232,7 @@ function scriviMesi_() {
     .sort((a, b) => (a.mese !== b.mese ? (a.mese < b.mese ? 1 : -1) : a.nome.localeCompare(b.nome, 'it')))
     .map(m => [new Date(Number(m.mese.slice(0, 4)), Number(m.mese.slice(5, 7)) - 1, 1), txt_(m.nome),
       Object.keys(m.sess).length, m.serie,
-      m.best ? String(m.best.carico).replace('.', ',') + ' × ' + m.best.rip : '', m.best ? m.best.e : '',
+      m.best ? String(m.best.carico) + ' × ' + m.best.rip : '', m.best ? m.best.e : '',
       Math.round(m.volume)]);
   const n = MESI_HEAD.length;
   let s = ss_().getSheetByName(SH.MESI);
