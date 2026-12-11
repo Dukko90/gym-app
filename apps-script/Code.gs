@@ -5,6 +5,8 @@
  * (Estensioni > Apps Script) e pubblicato come applicazione web.
  * Tutte le richieste devono contenere il token salvato nelle proprietà
  * dello script (vedi setup()).
+ * Token, richieste, lock, backup e scrittura della scheda Giorni stanno in Comune.gs,
+ * il file comune alle tre app: nel progetto Apps Script vanno caricati tutti e due.
  *
  * Il foglio resta la fonte di verità. Lo script scrive solo le colonne di dati:
  * le colonne calcolate (Esercizi C e H:K, Log/Archivio P:Q, Dashboard) restano formule.
@@ -15,7 +17,8 @@ const SH = {
   ESERCIZI: 'Esercizi',
   LOG: 'Log',
   SESSIONI: 'Sessioni',
-  ARCHIVIO: 'Archivio', // le righe del Log dei mesi condensati (fase 5), stesse colonne
+  ARCHIVIO: 'Archivio', // le righe del Log dei mesi condensati, stesse colonne
+  MESI: 'Mesi',         // un riepilogo per mese ed esercizio dei mesi condensati
   // I carichi con cui riparti: precompilano la prima volta di ogni esercizio, ma non sono storico
   // (niente sessioni, record, grafici). Stesse colonne del Log; può non esistere.
   PARTENZA: 'Valori di partenza',
@@ -136,22 +139,56 @@ const SES_COLS = 7;
 /* Setup (dall'editor)                                                 */
 /* ------------------------------------------------------------------ */
 
-/** Genera il token di accesso (esegui una volta dall'editor). */
-function setup() {
-  const props = PropertiesService.getScriptProperties();
-  let token = props.getProperty('TOKEN');
-  if (!token) {
-    token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 8);
-    props.setProperty('TOKEN', token);
-  }
-  Logger.log('TOKEN: ' + token);
-  return token;
+/**
+ * Da eseguire dall'editor (una volta, e di nuovo quando cambiano i trigger): installa
+ * - backupSettimanale ogni lunedì tra le 3 e le 4;
+ * - manutenzione ogni mattina tra le 4 e le 5: condensa i mesi chiusi e ricostruisce la scheda Giorni.
+ * Rieseguirla non crea doppioni.
+ */
+function installaTrigger() {
+  const gestiti = ['backupSettimanale', 'manutenzione'];
+  ScriptApp.getProjectTriggers()
+    .filter(t => gestiti.indexOf(t.getHandlerFunction()) >= 0)
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('backupSettimanale').timeBased().onWeekDay(ScriptApp.WeekDay[BACKUP.GIORNO])
+    .atHour(BACKUP.ORA).inTimezone(tz_()).create();
+  ScriptApp.newTrigger('manutenzione').timeBased().everyDays(1).atHour(INIZIO_GIORNO_H - 1).inTimezone(tz_()).create();
+  PropertiesService.getScriptProperties().setProperty('BACKUP_AUTO', 'sì');
+  Logger.log('Trigger installati: backupSettimanale ogni lunedì alle ' + BACKUP.ORA +
+    ', manutenzione ogni mattina alle ' + (INIZIO_GIORNO_H - 1) + '.');
 }
 
-/** Rigenera il token (invalida quello vecchio sul telefono). */
-function resetToken() {
-  PropertiesService.getScriptProperties().deleteProperty('TOKEN');
-  return setup();
+/**
+ * Da eseguire dall'editor dopo l'installazione (o dopo un aggiornamento che aggiunge schede):
+ * crea o ricostruisce la scheda Giorni e installa i trigger. Rieseguirla non fa danni.
+ */
+function inizializza() {
+  const giorni = withLock_(ricostruisciGiorni_);
+  installaTrigger();
+  Logger.log('Scheda Giorni: ' + giorni + ' giorni.');
+  return { giorni: giorni };
+}
+
+/** Lanciata dal trigger del mattino (o a mano): condensa i mesi chiusi e ricostruisce Giorni. */
+function manutenzione() {
+  const r = withLock_(() => {
+    const c = condensa_(new Date(), false);
+    c.giorni = ricostruisciGiorni_(); // prende anche le modifiche fatte a mano nel foglio
+    return c;
+  });
+  Logger.log((r.mesi.length
+    ? 'Condensati: ' + r.mesi.join(', ') + ' (' + r.righe + ' serie spostate in Archivio). '
+    : 'Niente da condensare. ') + 'Giorni: ' + r.giorni + '.');
+  return r;
+}
+
+/** Mostra cosa farebbe la condensazione senza scrivere nulla nel foglio. */
+function anteprimaCondensazione() {
+  const r = condensa_(new Date(), true);
+  Logger.log(r.mesi.length
+    ? 'Verrebbero condensati: ' + r.mesi.join(', ') + ' (' + r.righe + ' serie da spostare in Archivio)'
+    : 'Oggi non c\'è niente da condensare (resta nel Log tutto dal ' + r.aperto + ').');
+  return r;
 }
 
 /** Prova rapida dall'editor: stampa programma attivo, esercizi e ultime serie trovate. */
@@ -167,21 +204,6 @@ function test() {
 /* ------------------------------------------------------------------ */
 /* Entry points                                                        */
 /* ------------------------------------------------------------------ */
-
-/** Solo POST: in GET il token finirebbe nell'indirizzo (cronologia, log). */
-function doGet() {
-  return json_({ ok: false, error: 'Usa una richiesta POST' });
-}
-
-function doPost(e) {
-  let body = {};
-  try {
-    body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-  } catch (err) {
-    return json_({ ok: false, error: 'JSON non valido' });
-  }
-  return handle_(body);
-}
 
 function handle_(req) {
   try {
@@ -238,60 +260,6 @@ function handle_(req) {
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-function ss_() {
-  return SpreadsheetApp.getActiveSpreadsheet();
-}
-
-function sheet_(name) {
-  const s = ss_().getSheetByName(name);
-  if (!s) throw new Error('Scheda mancante: ' + name);
-  return s;
-}
-
-function json_(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
-}
-
-function checkToken_(token) {
-  const expected = PropertiesService.getScriptProperties().getProperty('TOKEN');
-  if (!expected) throw retry_('Token non configurato: esegui setup() nell\'editor Apps Script');
-  if (!token || String(token) !== expected) throw retry_('Token non valido');
-}
-
-/** Errore passeggero: l'app non scarta l'operazione, la riprova più tardi. */
-function retry_(msg) {
-  const err = new Error(msg);
-  err.retry = true;
-  return err;
-}
-
-function withLock_(fn) {
-  const lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(20000);
-  } catch (err) {
-    throw retry_('Foglio occupato da un\'altra operazione: riprovo più tardi');
-  }
-  try {
-    return fn();
-  } finally {
-    SpreadsheetApp.flush();
-    lock.releaseLock();
-  }
-}
-
-/** Numero o null se la cella/il campo è vuoto (accetta anche la virgola). */
-function numOrNull_(v) {
-  if (v === '' || v === null || v === undefined) return null;
-  const n = typeof v === 'number' ? v : Number(String(v).replace(',', '.'));
-  return isFinite(n) ? n : null;
-}
-
-/** Numero, 0 se vuoto o non valido. */
-function num_(v) {
-  return numOrNull_(v) || 0;
-}
-
 /** "sì" nel foglio ↔ true nell'app. */
 function si_(v) {
   if (v === true) return true;
@@ -301,15 +269,6 @@ function si_(v) {
 /** Chiave per confrontare i nomi: maiuscole, spazi agli estremi e accenti non contano. */
 function key_(name) {
   return String(name || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
-}
-
-/**
- * Testo da scrivere in una cella: se comincia con = + - @ il foglio lo leggerebbe come formula,
- * quindi lo forzo a testo con l'apostrofo, che non fa parte del valore e non si vede.
- */
-function txt_(v) {
-  const s = String(v === null || v === undefined ? '' : v).trim();
-  return /^[=+\-@]/.test(s) ? "'" + s : s;
 }
 
 /** Nome di un esercizio: obbligatorio e mai scambiabile per una formula. */
@@ -322,23 +281,6 @@ function nome_(v) {
 
 function fmtDate_(d) {
   return Utilities.formatDate(d, tz_(), 'yyyy-MM-dd');
-}
-
-function parseDate_(s) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
-  if (!m) throw new Error('Data non valida: ' + s);
-  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-}
-
-/** Data di una cella come yyyy-MM-dd (anche se scritta a mano come 27/11/2026). */
-function cellDate_(v) {
-  if (v instanceof Date) return fmtDate_(v);
-  if (typeof v === 'string') {
-    const it = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v.trim());
-    if (it) return it[3] + '-' + ('0' + it[2]).slice(-2) + '-' + ('0' + it[1]).slice(-2);
-    return v.trim();
-  }
-  return '';
 }
 
 function cellTime_(v) {
@@ -378,7 +320,8 @@ function ensureRows_(sheet, lastNeeded) {
   const max = sheet.getMaxRows();
   if (lastNeeded < max) return;
   const add = lastNeeded - max + 50;
-  if (lastRow_(sheet) < max) {
+  // (con sole due righe, la prima è l'intestazione: le righe nuove prenderebbero il suo stile)
+  if (lastRow_(sheet) < max && max > 2) {
     sheet.insertRowsAfter(max - 1, add);
     return;
   }
@@ -404,17 +347,6 @@ function righe_(s, cols) {
   const last = s ? lastRow_(s) : 1;
   if (last < 2) return { sheet: s, rows: [] };
   return { sheet: s, rows: s.getRange(2, 1, last - 1, typeof cols === 'function' ? cols(s) : cols).getValues() };
-}
-
-/** Raggruppa indici ordinati in blocchi contigui: [{ start, len }]. */
-function blocchi_(idx) {
-  const out = [];
-  idx.forEach(i => {
-    const last = out[out.length - 1];
-    if (last && last.start + last.len === i) last.len++;
-    else out.push({ start: i, len: 1 });
-  });
-  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -814,6 +746,11 @@ function addSets_(sets) {
   const last = lastRow_(sheet);
   const existing = {};
   if (last > 1) sheet.getRange(2, L.ID + 1, last - 1, 1).getValues().forEach(r => { if (r[0]) existing[String(r[0])] = true; });
+  // serie di un mese già condensato (arrivata tardi dalla coda offline): può essere già in Archivio
+  const aperto = primoMeseAperto_(new Date());
+  if (sets.some(x => String(cellDate_(x && x.data) || '').slice(0, 7) < aperto)) {
+    archivioRows_().rows.forEach(r => { if (r[L.ID]) existing[String(r[L.ID])] = true; });
+  }
   const rows = [];
   const result = [];
   const nuoveSessioni = {};
@@ -840,6 +777,7 @@ function addSets_(sets) {
     ensureRows_(sheet, start + rows.length - 1);
     sheet.getRange(start, 1, rows.length, cols).setValues(rows);
     creaSessioniMancanti_(Object.keys(nuoveSessioni).map(k => nuoveSessioni[k]));
+    aggiornaGiorni_(rows.map(r => fmtDate_(r[L.DATA])));
   }
   return result;
 }
@@ -883,21 +821,22 @@ function saveSession_(s) {
     rowNum = lastRow_(ses.sheet) + 1;
     ensureRows_(ses.sheet, rowNum);
   }
+  const primaData = i >= 0 ? cellDate_(ses.rows[i][1]) : cur.data;
   ses.sheet.getRange(rowNum, 1, 1, SES_COLS).setValues([row]);
-  // data o giorno cambiati: li allineo anche sulle serie della sessione nel Log
+  // data o giorno cambiati: li allineo anche sulle serie della sessione (Log e Archivio)
   if (i >= 0 && (s.data !== undefined || s.giorno !== undefined)) allineaSerie_(id, cur);
+  aggiornaGiorni_([primaData, cur.data]); // inizio, fine o data cambiano i minuti del giorno
   return cur;
 }
 
 function allineaSerie_(id, cur) {
-  const log = logRows_();
   const data = parseDate_(cur.data);
-  log.rows.forEach((r, i) => {
+  [logRows_(), archivioRows_()].forEach(t => t.rows.forEach((r, i) => {
     if (String(r[L.SESS]) !== id) return;
     if (cellDate_(r[L.DATA]) === cur.data && String(r[L.GIORNO]) === cur.giorno) return;
-    log.sheet.getRange(i + 2, L.DATA + 1).setValue(data);
-    log.sheet.getRange(i + 2, L.GIORNO + 1).setValue(txt_(cur.giorno));
-  });
+    t.sheet.getRange(i + 2, L.DATA + 1).setValue(data);
+    t.sheet.getRange(i + 2, L.GIORNO + 1).setValue(txt_(cur.giorno));
+  }));
 }
 
 /**
@@ -935,6 +874,8 @@ function updateSet_(req) {
   v.sheet.getRange(v.rowNum, L.SESS + 1, 1, out.length).setValues([out]);
   const set = rowToSet_(r);
   set.archiviata = Boolean(v.archiviata);
+  if (v.archiviata) scriviMesi_();
+  aggiornaGiorni_([set.data]);
   return set;
 }
 
@@ -942,6 +883,8 @@ function deleteSet_(id) {
   const v = trovaSerie_(id);
   if (!v) return false; // già eliminata
   v.sheet.deleteRow(v.rowNum);
+  if (v.archiviata) scriviMesi_();
+  aggiornaGiorni_([cellDate_(v.row[L.DATA])]);
   return true;
 }
 
@@ -950,16 +893,21 @@ function deleteSession_(id) {
   id = String(id || '').trim();
   if (!id) throw new Error('ID della sessione mancante');
   let serie = 0;
-  [logRows_(), archivioRows_()].forEach(t => {
+  let archiviate = 0;
+  const date = [];
+  [logRows_(), archivioRows_()].forEach((t, n) => {
     if (!t.sheet) return;
     const idx = [];
-    t.rows.forEach((r, i) => { if (String(r[L.SESS]) === id) idx.push(i); });
+    t.rows.forEach((r, i) => { if (String(r[L.SESS]) === id) { idx.push(i); date.push(cellDate_(r[L.DATA])); } });
     blocchi_(idx).reverse().forEach(b => t.sheet.deleteRows(b.start + 2, b.len));
     serie += idx.length;
+    if (n === 1) archiviate = idx.length;
   });
   const ses = sessioniRows_();
   const i = ses.rows.findIndex(r => String(r[0]) === id);
-  if (i >= 0) ses.sheet.deleteRow(i + 2);
+  if (i >= 0) { date.push(cellDate_(ses.rows[i][1])); ses.sheet.deleteRow(i + 2); }
+  if (archiviate) scriviMesi_();
+  aggiornaGiorni_(date);
   return { deleted: i >= 0 || serie > 0, serie: serie };
 }
 
@@ -1066,6 +1014,258 @@ function stats_(dal) {
     .filter(s => s.id && s.data && s.data >= da)
     .map(s => ({ id: s.id, data: s.data, programma: s.programma, giorno: s.giorno, inizio: s.inizio, fine: s.fine }));
   return { dal: da, serie: serie, sessioni: sessioni };
+}
+
+/* ------------------------------------------------------------------ */
+/* Scheda Giorni: il riepilogo di ogni giorno (lo legge Turboanalisi)  */
+/* ------------------------------------------------------------------ */
+/*
+ * Una riga per ogni giorno di allenamento, dal più vecchio: allenamenti, serie allenanti (senza
+ * riscaldamento), volume in kg (come la colonna Volume: peso corporeo a corpo libero, doppio con
+ * manubri e monolaterali) e minuti. Il giorno è quello in cui inizia l'allenamento e, come nelle
+ * altre app, cambia alle 5 del mattino: un allenamento iniziato all'una di notte conta per il giorno prima.
+ * Si aggiorna a ogni modifica dall'app (solo i giorni toccati) e si ricostruisce ogni mattina.
+ */
+const INIZIO_GIORNO_H = 5;
+const GIORNI = {
+  NOME: 'Giorni',
+  HEAD: ['Data', 'Allenamenti', 'Serie', 'Volume (kg)', 'Minuti'],
+  LARGHEZZE: [110, 100, 70, 100, 80],
+  formati: (s, n) => {
+    s.getRange(2, 2, n, 2).setNumberFormat('0');
+    s.getRange(2, 3, n, 1).setFontWeight('bold').setFontColor('#1a7f37');
+    s.getRange(2, 4, n, 1).setNumberFormat('#,##0');
+    s.getRange(2, 5, n, 1).setNumberFormat('0');
+  },
+};
+
+/** Giorno in corso (yyyy-MM-dd): prima delle 5 del mattino è ancora il giorno prima. */
+function oggi_(now) {
+  now = now || new Date();
+  const h = Number(Utilities.formatDate(now, tz_(), 'HH'));
+  return fmtDate_(h < INIZIO_GIORNO_H ? new Date(now.getTime() - 864e5) : now);
+}
+
+/** yyyy-MM-dd spostato di n giorni. */
+function piuGiorni_(k, n) {
+  const d = parseDate_(k);
+  return fmtDate_(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n));
+}
+
+/** Minuti dalla mezzanotte di un'ora "HH:mm", oppure null. */
+function minutiOra_(t) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+/** Giorno di un allenamento dalla data e dall'ora di inizio (prima delle 5 = giorno prima). */
+function giornoDi_(data, ora) {
+  const t = minutiOra_(ora);
+  return t !== null && t < INIZIO_GIORNO_H * 60 ? piuGiorni_(data, -1) : data;
+}
+
+/**
+ * Righe della scheda Giorni dalle serie (righe di Log o Archivio): { 'yyyy-MM-dd': riga }.
+ * sessioni: [rowToSession_]; doppi: doppiVolume_().
+ * Minuti: da Inizio a Fine della sessione; senza fine, dall'inizio (o dalla prima serie) all'ultima serie.
+ */
+function totaliGiorni_(rows, sessioni, doppi) {
+  const ses = {};
+  sessioni.forEach(x => { if (x.id) ses[x.id] = x; });
+  const per = {};
+  const orari = {}; // sessione -> { min, max } in minuti, dalle ore delle serie
+  rows.forEach(r => {
+    if (!String(r[L.ES] || '').trim()) return;
+    const s = rowToSet_(r);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s.data)) return;
+    const x = ses[s.sessione];
+    const k = x && x.data ? giornoDi_(x.data, x.inizio) : giornoDi_(s.data, s.ora);
+    const g = per[k] || (per[k] = { sess: {}, serie: 0, volume: 0 });
+    const id = s.sessione || 'senza-' + s.data;
+    g.sess[id] = true;
+    let t = minutiOra_(s.ora);
+    const ini = x ? minutiOra_(x.inizio) : null;
+    if (t !== null && ini !== null && t + 720 < ini) t += 1440; // serie dopo mezzanotte (più di 12 ore "prima" dell'inizio)
+    if (t !== null) {
+      const o = orari[id] || (orari[id] = { min: t, max: t });
+      o.min = Math.min(o.min, t); o.max = Math.max(o.max, t);
+    }
+    if (s.tipo === 'riscaldamento') return;
+    g.serie += 1;
+    g.volume += tot_(s) * s.rip * fattoreVolume_(s, doppi);
+  });
+  const out = {};
+  Object.keys(per).forEach(k => {
+    const g = per[k];
+    let minuti = 0;
+    Object.keys(g.sess).forEach(id => {
+      const x = ses[id];
+      const o = orari[id];
+      const ini = x ? minutiOra_(x.inizio) : null;
+      const fin = x ? minutiOra_(x.fine) : null;
+      if (ini !== null && fin !== null) minuti += fin >= ini ? fin - ini : fin + 1440 - ini;
+      else if (o) minuti += o.max - (ini === null ? o.min : Math.min(o.min, ini));
+    });
+    out[k] = [parseDate_(k), Object.keys(g.sess).length, g.serie, Math.round(g.volume), minuti];
+  });
+  return out;
+}
+
+/** Ricostruisce l'intera scheda Giorni da Log e Archivio (la crea se manca). Restituisce quanti giorni. */
+function ricostruisciGiorni_() {
+  const rows = archivioRows_().rows.concat(logRows_().rows);
+  const per = totaliGiorni_(rows, sessioniRows_().rows.map(rowToSession_), doppiVolume_());
+  scriviGiorni_(Object.keys(per).sort().map(k => per[k]));
+  return Object.keys(per).length;
+}
+
+/**
+ * Aggiorna in Giorni i giorni delle serie toccate (dates = le loro date). Un allenamento iniziato prima
+ * delle 5 conta per il giorno prima, quindi ricalcolo anche quello. Un giorno rimasto senza serie sparisce.
+ */
+function aggiornaGiorni_(dates) {
+  const keys = {};
+  (dates || []).forEach(k => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(k || ''))) return;
+    keys[k] = true;
+    keys[piuGiorni_(k, -1)] = true;
+  });
+  const list = Object.keys(keys).sort();
+  if (!list.length) return;
+  if (!ss_().getSheetByName(GIORNI.NOME)) { ricostruisciGiorni_(); return; }
+  const want = {};
+  list.forEach(k => { want[k] = true; want[piuGiorni_(k, 1)] = true; });
+  let rows = logRows_().rows;
+  if (list[0].slice(0, 7) < primoMeseAperto_(new Date())) rows = archivioRows_().rows.concat(rows); // mese già condensato
+  rows = rows.filter(r => want[cellDate_(r[L.DATA])]);
+  aggiornaRigheGiorni_(totaliGiorni_(rows, sessioniRows_().rows.map(rowToSession_), doppiVolume_()), list);
+}
+
+/* ------------------------------------------------------------------ */
+/* Condensazione mensile (schede Archivio e Mesi)                      */
+/* ------------------------------------------------------------------ */
+/*
+ * Dal 15 di ogni mese le serie del mese precedente passano dal Log all'Archivio (stesse colonne)
+ * e la scheda Mesi riassume ogni mese per esercizio. Il Log resta così corto. App, formule di
+ * Esercizi e scheda Giorni leggono anche l'Archivio: storico, record e ultime volte non cambiano.
+ * Le sessioni restano tutte in Sessioni.
+ */
+const GIORNO_CONDENSA = 15;
+const MESI_HEAD = ['Mese', 'Esercizio', 'Sessioni', 'Serie', 'Miglior serie', 'Record e1RM (kg)', 'Volume (kg)'];
+
+/** yyyy-MM del primo mese che resta nel Log: prima del 15 il mese scorso, dal 15 quello corrente. */
+function primoMeseAperto_(now) {
+  const t = oggi_(now);
+  let y = Number(t.slice(0, 4));
+  let m = Number(t.slice(5, 7));
+  if (Number(t.slice(8, 10)) < GIORNO_CONDENSA) {
+    m -= 1;
+    if (!m) { m = 12; y -= 1; }
+  }
+  return y + '-' + ('0' + m).slice(-2);
+}
+
+/** Archivio: copia vuota del Log (stesse colonne, formule di e1RM e Volume, bande e formati). */
+function archivio_() {
+  const ss = ss_();
+  let s = ss.getSheetByName(SH.ARCHIVIO);
+  if (s) return s;
+  s = sheet_(SH.LOG).copyTo(ss).setName(SH.ARCHIVIO);
+  const last = lastRow_(s);
+  if (last > 1) s.getRange(2, 1, last - 1, logCols_(s)).clearContent();
+  if (s.getMaxRows() > 2) s.deleteRows(3, s.getMaxRows() - 2); // intestazione + una riga di scorta
+  return s;
+}
+
+/**
+ * Sposta in Archivio le serie dei mesi chiusi e riscrive Mesi. Idempotente: se si interrompe a metà,
+ * il giro dopo riparte senza doppioni (le serie già archiviate si riconoscono dall'ID).
+ * prova = true: dice solo cosa farebbe.
+ */
+function condensa_(now, prova) {
+  const aperto = primoMeseAperto_(now);
+  const log = logRows_();
+  const idx = [];
+  const mesi = {};
+  log.rows.forEach((r, i) => {
+    if (!String(r[L.ES] || '').trim() && !String(r[L.ID] || '').trim()) return;
+    const k = cellDate_(r[L.DATA]).slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(k) || k >= aperto) return;
+    idx.push(i);
+    mesi[k] = true;
+  });
+  const res = { aperto: aperto, mesi: Object.keys(mesi).sort(), righe: idx.length };
+  if (!idx.length || prova) return res;
+
+  // 1) copia in Archivio le serie che non ci sono già (solo le colonne di dati: e1RM e Volume sono formule)
+  const arch = archivio_();
+  const cols = Math.min(logCols_(log.sheet), logCols_(arch));
+  const gia = {};
+  const lastA = lastRow_(arch);
+  if (lastA > 1) arch.getRange(2, L.ID + 1, lastA - 1, 1).getValues().forEach(r => { if (r[0]) gia[String(r[0])] = true; });
+  const daCopiare = idx.filter(i => !log.rows[i][L.ID] || !gia[String(log.rows[i][L.ID])]);
+  blocchi_(daCopiare).forEach(b => {
+    const target = lastRow_(arch) + 1;
+    ensureRows_(arch, target + b.len - 1);
+    // copyTo tra schede dello stesso file conserva valori e formati identici (date, ore)
+    log.sheet.getRange(b.start + 2, 1, b.len, cols).copyTo(arch.getRange(target, 1), { contentsOnly: true });
+  });
+
+  // 2) riepilogo in Mesi
+  scriviMesi_();
+
+  // 3) togli le serie dal Log, dal basso verso l'alto (lasciando sempre righe libere in fondo)
+  const s = log.sheet;
+  if (s.getMaxRows() - idx.length < 3) s.insertRowsAfter(s.getMaxRows() - 1, 10);
+  blocchi_(idx).reverse().forEach(b => s.deleteRows(b.start + 2, b.len));
+  return res;
+}
+
+/** Riscrive la scheda Mesi dall'Archivio: per mese (dal più recente) ed esercizio. */
+function scriviMesi_() {
+  const doppi = doppiVolume_();
+  const per = {};
+  archivioRows_().rows.forEach(r => {
+    if (!String(r[L.ES] || '').trim()) return;
+    const s = rowToSet_(r);
+    const mese = s.data.slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(mese)) return;
+    const nome = s.esercizio.trim() + (s.mono ? ' (monolaterale)' : '');
+    const k = mese + '|' + nome;
+    const m = per[k] || (per[k] = { mese: mese, nome: nome, sess: {}, serie: 0, best: null, volume: 0 });
+    if (s.tipo === 'riscaldamento') return;
+    m.sess[s.sessione || s.data] = true;
+    m.serie += 1;
+    m.volume += tot_(s) * s.rip * fattoreVolume_(s, doppi);
+    const e = e1rm_(tot_(s), s.rip);
+    if (e > 0 && (!m.best || e > m.best.e)) m.best = { e: e, carico: tot_(s), rip: s.rip };
+  });
+  const rows = Object.keys(per).map(k => per[k])
+    .sort((a, b) => (a.mese !== b.mese ? (a.mese < b.mese ? 1 : -1) : a.nome.localeCompare(b.nome, 'it')))
+    .map(m => [new Date(Number(m.mese.slice(0, 4)), Number(m.mese.slice(5, 7)) - 1, 1), txt_(m.nome),
+      Object.keys(m.sess).length, m.serie,
+      m.best ? String(m.best.carico).replace('.', ',') + ' × ' + m.best.rip : '', m.best ? m.best.e : '',
+      Math.round(m.volume)]);
+  const n = MESI_HEAD.length;
+  let s = ss_().getSheetByName(SH.MESI);
+  if (!s) {
+    s = ss_().insertSheet(SH.MESI);
+    s.getRange(1, 1, 1, n).setValues([MESI_HEAD]).setFontColor('#ffffff').setFontWeight('bold').setBackground('#24292f');
+    s.setFrozenRows(1);
+    s.setHiddenGridlines(true);
+  }
+  ensureRows_(s, rows.length + 1);
+  const last = lastRow_(s);
+  if (last > 1) s.getRange(2, 1, last - 1, n).clearContent();
+  if (rows.length) {
+    s.getRange(2, 1, rows.length, n).setValues(rows);
+    s.getRange(2, 1, rows.length, 1).setNumberFormat('mmmm yyyy');
+    s.getRange(2, 6, rows.length, 1).setNumberFormat('0.0');
+    s.getRange(2, 7, rows.length, 1).setNumberFormat('#,##0');
+  }
+  const extra = s.getMaxRows() - Math.max(rows.length + 2, 2);
+  if (extra > 0) s.deleteRows(s.getMaxRows() - extra + 1, extra); // una sola riga libera in fondo
+  return rows.length;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1176,23 +1376,13 @@ function pesoSerie_(nome, on, imp) {
 /* Backup settimanale                                                  */
 /* ------------------------------------------------------------------ */
 
-const BACKUP_CARTELLA = 'Backup Scheda allenamento';
-const BACKUP_TENUTI = 8; // le copie più vecchie finiscono nel cestino di Drive (recuperabili per 30 giorni)
-
-/**
- * Attiva il backup automatico (esegui una volta dall'editor): ogni lunedì tra le 3 e le 4 di notte
- * una copia del foglio finisce nella cartella "Backup Scheda allenamento", accanto al foglio.
- * Fa subito anche il primo backup. Rieseguirla non crea doppioni del trigger.
- */
-function installaBackup() {
-  ScriptApp.getProjectTriggers()
-    .filter(t => t.getHandlerFunction() === 'backupSettimanale')
-    .forEach(t => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('backupSettimanale').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(3).create();
-  PropertiesService.getScriptProperties().setProperty('BACKUP_AUTO', 'sì');
-  const b = withLock_(() => backup_());
-  Logger.log('Backup automatico attivo (ogni lunedì notte). Primo backup: %s', b.nome);
-}
+const BACKUP = {
+  CARTELLA: 'Backup Scheda allenamento', // sottocartella accanto al foglio
+  PREFISSO: 'Scheda allenamento 2.0 - backup ', // + data aaaa-mm-gg
+  TENERE: 8, // le copie più vecchie finiscono nel cestino di Drive (recuperabili per 30 giorni)
+  GIORNO: 'MONDAY', ORA: 3,
+  PROP: 'BACKUP_CARTELLA_ID',
+};
 
 /** Lo chiama il trigger settimanale. */
 function backupSettimanale() {
@@ -1200,35 +1390,18 @@ function backupSettimanale() {
 }
 
 /**
- * Copia del foglio nella cartella dei backup (la crea se manca). Un backup dello stesso giorno
- * sostituisce quello di prima; oltre BACKUP_TENUTI copie le più vecchie vanno nel cestino.
+ * Copia del foglio nella cartella dei backup (vedi Comune.gs): un backup dello stesso giorno sostituisce
+ * quello di prima, oltre BACKUP.TENERE copie le più vecchie vanno nel cestino, una copia rinominata
+ * a mano non si tocca. Ricorda quando è stato fatto, per le Impostazioni dell'app.
  */
 function backup_() {
-  const ss = ss_();
-  const file = DriveApp.getFileById(ss.getId());
-  const parents = file.getParents();
-  const parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
-  const it = parent.getFoldersByName(BACKUP_CARTELLA);
-  const folder = it.hasNext() ? it.next() : parent.createFolder(BACKUP_CARTELLA);
-  const adesso = new Date();
-  const prefisso = ss.getName() + ' - backup ';
-  const nome = prefisso + fmtDate_(adesso);
-  const copie = [];
-  const fi = folder.getFiles();
-  while (fi.hasNext()) {
-    const f = fi.next();
-    if (f.getName() === nome) f.setTrashed(true);
-    else if (f.getName().indexOf(prefisso) === 0) copie.push(f);
-  }
-  const copia = file.makeCopy(nome, folder);
-  copie.sort((a, b) => b.getDateCreated().getTime() - a.getDateCreated().getTime());
-  copie.slice(BACKUP_TENUTI - 1).forEach(f => f.setTrashed(true));
-  const quando = Utilities.formatDate(adesso, tz_(), 'yyyy-MM-dd HH:mm');
+  const r = copiaBackup_();
+  const quando = Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd HH:mm');
   PropertiesService.getScriptProperties().setProperty('BACKUP_ULTIMO', quando);
-  return { quando: quando, nome: nome, cartella: BACKUP_CARTELLA, url: copia.getUrl(), automatico: backupAttivo_() };
+  return { quando: quando, nome: r.nome, cartella: BACKUP.CARTELLA, url: r.url, automatico: backupAttivo_() };
 }
 
-/** Il trigger settimanale è stato installato (lo segna installaBackup). */
+/** Il trigger settimanale è stato installato (lo segna installaTrigger). */
 function backupAttivo_() {
   return PropertiesService.getScriptProperties().getProperty('BACKUP_AUTO') === 'sì';
 }
@@ -1287,6 +1460,7 @@ function saveExercise_(vecchioNome, e) {
   const eraCl = Boolean(cur) && key_(cur.attrezzo) === CORPO_LIBERO;
   const ora = key_(v.attrezzo) === CORPO_LIBERO;
   if (cur && eraCl !== ora) pesoSerie_(nome, ora, imp);
+  if (cur) ricalcolaRiepiloghi_(); // nome, attrezzo, lateralità o volume doppio cambiano volumi e nomi già registrati
   const out = esercizioDaRiga_([nome, v.gruppo, '', v.attrezzo, v.passo, v.monoBi, v.note, cur ? cur.ultimaData : '', '', '', '', v.secondari, v.volumeDoppio], imp);
   out.ultimaData = cur ? cur.ultimaData : '';
   return out;
@@ -1318,7 +1492,14 @@ function deleteExercise_(nome) {
   if (!cur) return false; // già eliminato
   if (es.sheet.getMaxRows() - 1 <= 1) es.sheet.insertRowsAfter(es.sheet.getMaxRows(), 1); // non si può togliere l'ultima riga libera
   es.sheet.deleteRow(cur.row);
+  ricalcolaRiepiloghi_(); // le sue serie contano ora volume semplice, come nella colonna Volume
   return true;
+}
+
+/** Dopo una modifica al database degli esercizi: Giorni da capo e, se c'è un Archivio, Mesi. */
+function ricalcolaRiepiloghi_() {
+  ricostruisciGiorni_();
+  if (archivioRows_().rows.length) scriviMesi_();
 }
 
 /* ------------------------------------------------------------------ */

@@ -6,7 +6,7 @@ Web app installabile (PWA) per segnare gli allenamenti in palestra dal telefono,
 - L'app legge e scrive tramite un piccolo backend Apps Script legato al foglio.
 - Funziona anche offline: le serie vanno in coda e partono appena torna la rete.
 
-Stato: **fase 4+**: Allenamento (con riepilogo finale e calcolo dei dischi), Storico con grafici, correzione delle serie e Progressi (serie a settimana per muscolo, bilancio del bimestre), Database (esercizi e programmi), Impostazioni, backup settimanale del foglio. Prossima fase: condensazione mensile dei dati vecchi.
+Stato: **fase 5**: Allenamento (con riepilogo finale e calcolo dei dischi), Storico con grafici, correzione delle serie e Progressi (serie a settimana per muscolo, bilancio del bimestre), Database (esercizi e programmi), Impostazioni, backup settimanale del foglio, condensazione mensile dei dati vecchi e scheda Giorni per Turboanalisi.
 
 ## Come è fatto
 
@@ -22,7 +22,9 @@ index.html, app.js, sw.js                    apps-script/Code.gs          Scheda
 | Esercizi | Database degli esercizi: gruppo, **secondari** (colonna L: codici dei gruppi lavorati in parte, per esempio *Tr, FD*; contano mezza serie nei Progressi), attrezzo, **passo** dei pulsanti − / + (vuoto = quello dell'attrezzo), **Lateralità** (colonna F *Mono/bi*: *sì* = svincolata, si fa sia a due lati sia a uno e ha il selettore Bilaterale | Monolaterale; vuota = vincolata, conta solo il bilaterale), note, **Volume ×2** (colonna M: *sì* / *no* / vuota = di base, cioè doppio con i manubri; conta solo per la lateralità vincolata). Le colonne C, H:K (gruppo muscolare, ultima volta, record) e N (*Fattore volume*, 2 o 1) sono formule |
 | Log | Una riga per serie: data, ora, sessione, giorno, esercizio, n° serie, carico, ripetizioni, tipo (normale / drop / riscaldamento), cedimento, note, ID, ordine, monolaterale, **peso corporeo** (O: solo negli esercizi a corpo libero, il peso del giorno). e1RM e volume (P:Q) sono calcolati sul peso sollevato (carico + peso corporeo); il volume è × 2 per le serie monolaterali e per gli esercizi con *Fattore volume* 2 |
 | Sessioni | Una riga per allenamento: ID, data, programma, giorno, inizio, fine, note |
-| Mesi, Archivio | Per la condensazione mensile (fase 5): riepiloghi per esercizio e righe del Log dei mesi chiusi |
+| Archivio | Le serie dei mesi condensati, con le stesse colonne del Log (e1RM e Volume restano formule) |
+| Mesi | Per ogni mese condensato (dal più recente) ed esercizio: sessioni, serie allenanti, miglior serie, record di 1RM stimato e volume. La riscrive lo script |
+| Giorni | Una riga per giorno di allenamento: allenamenti, serie allenanti, volume (kg) e minuti. La scrive lo script, la legge Turboanalisi (vedi sotto). Non va modificata a mano |
 | Impostazioni | Programma attivo e recupero predefinito (celle gialle), ID o link del foglio **Turboanalisi** (B4, da cui si legge il peso corporeo), elenco programmi e giorni, codici dei gruppi muscolari, passo predefinito e peso del bilanciere per attrezzo (L:N, colonna N *Bilanciere (kg)*), serie minime e massime a settimana per gruppo (P:S) |
 | Valori di partenza | Stesse colonne del Log: i carichi importati dalla scheda originale. Precompilano la prima volta di ogni esercizio (sulla card: *Partenza …*) ma non sono storico: niente sessioni, record né grafici. Lo storico parte dal 30/11/2026 |
 
@@ -60,18 +62,18 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
   - **Bilancio del bimestre**: gli allenamenti di fila con lo stesso programma formano un blocco. Per ogni esercizio del blocco, la serie migliore (1RM stimato) del primo e dell'ultimo allenamento, divisi per giorno, con la media dei progressi. Quando cambi programma attivo, l'avviso propone **Bilancio di …** di quello appena chiuso. Legge le ultime 26 settimane.
 - **Esercizi a corpo libero** (attrezzo *Corpo libero*, per esempio trazioni e dips): nella card la colonna si chiama *In più* e ci segni solo il peso aggiunto (0 = solo il corpo; negativo se usi un'assistenza). Il peso sollevato è l'ultima pesata dell'app della salute (scheda *Misure* del foglio Turboanalisi) più il carico in più, e si vede in fondo alla card. Ogni serie tiene il peso corporeo del giorno in cui l'hai fatta (Log, colonna O), così 1RM stimato, volume, record e storico restano giusti quando il peso cambia. Se un esercizio diventa a corpo libero (o smette di esserlo) le sue serie già registrate prendono il peso della pesata di quel giorno (o lo perdono). Il peso attuale è in Impostazioni → **Peso corporeo**.
 - **Attrezzi** (in Impostazioni): per ogni attrezzo il **passo** dei tasti − / + (vale per gli esercizi senza passo proprio) e il **peso del bilanciere** usato dal calcolo dei dischi (vuoto = niente dischi). Si salvano nel foglio, Impostazioni M e N.
-- **Backup**: ogni lunedì notte lo script copia il foglio nella cartella *Backup Scheda allenamento*, accanto al foglio, e tiene le ultime 8 copie (le più vecchie vanno nel cestino di Drive). In Impostazioni vedi l'ultimo backup e puoi farne uno subito.
+- **Backup**: ogni lunedì notte lo script copia il foglio nella cartella *Backup Scheda allenamento*, accanto al foglio, e tiene le ultime 8 copie (le più vecchie vanno nel cestino di Drive). Una copia rinominata a mano (es. aggiungendo "tienila") non viene mai cestinata. In Impostazioni vedi l'ultimo backup e puoi farne uno subito.
 - Il pallino in alto a destra: verde = sincronizzato, arancio = modifiche in coda, rosso = offline. Senza rete le serie restano sul telefono e partono da sole appena torna; una serie non ancora arrivata al foglio ha un puntino arancio accanto al numero.
 - Gli aggiornamenti dell'app arrivano da soli alla prima apertura con la rete; la versione è in fondo alle Impostazioni.
 
 ## Installazione del backend (una volta sola)
 
 1. Apri il foglio **Scheda allenamento 2.0** → menu **Estensioni → Apps Script**.
-2. Sostituisci tutto il contenuto di `Codice.gs` con quello di [`apps-script/Code.gs`](apps-script/Code.gs) (deve esserci una sola copia del codice nel progetto).
+2. Sostituisci tutto il contenuto di `Codice.gs` con quello di [`apps-script/Code.gs`](apps-script/Code.gs) e aggiungi un secondo file `Comune.gs` con il contenuto di [`apps-script/Comune.gs`](apps-script/Comune.gs), il codice comune alle tre app (deve esserci una sola copia di ciascuno nel progetto).
 3. Nelle **Impostazioni progetto** (icona ingranaggio) imposta il fuso orario *Europe/Rome*, oppure spunta "Mostra file manifest appsscript.json" e incolla [`apps-script/appsscript.json`](apps-script/appsscript.json).
 4. Torna all'editor, scegli la funzione **`setup`** in alto e premi **Esegui**. Autorizza l'accesso al foglio. Nel log compare `TOKEN: ...`: copialo e tienilo per l'app.
 5. Nel foglio, scheda Impostazioni, cella **B4**: incolla il link (o l'ID) del foglio **Turboanalisi** dell'app della salute, da cui si legge il peso corporeo.
-6. Scegli la funzione **`installaBackup`** e premi **Esegui**: chiede il permesso di usare Drive (per le copie) e i trigger, attiva il backup del lunedì notte e fa subito il primo.
+6. Scegli la funzione **`inizializza`** e premi **Esegui**: chiede il permesso di usare Drive (per le copie) e i trigger, crea la scheda **Giorni** e installa il backup del lunedì notte e la manutenzione di ogni mattina (condensazione e Giorni). Rieseguirla non crea doppioni.
 7. Esegui **`test`**: la prima volta chiede il permesso di leggere gli altri fogli (per Turboanalisi); il log mostra programma attivo, numero di esercizi, giorni e peso corporeo.
 8. **Esegui il deployment → Nuovo deployment** → tipo **Applicazione web**:
    - Esegui come: **Me**
@@ -82,7 +84,42 @@ Repo → **Settings → Pages** → *Source*: **Deploy from a branch**, branch `
 
 ## Aggiornare il backend
 
-Dopo aver modificato `Code.gs`: **Esegui il deployment → Gestisci deployment → modifica (matita) → Versione: Nuova versione → Esegui il deployment**. L'URL resta lo stesso.
+Lo pubblica Claude con `clasp` (carica `Code.gs` e `Comune.gs` e aggiorna il deployment esistente: l'URL resta lo stesso). A mano: incolla i due file, poi **Esegui il deployment → Gestisci deployment → modifica (matita) → Versione: Nuova versione → Esegui il deployment**.
+
+## Condensazione mensile
+
+- Ogni mattina tra le 4 e le 5 il trigger `manutenzione` controlla se c'è un mese da chiudere: dal **15** di ogni mese le serie del mese precedente passano dal **Log** all'**Archivio** (stesse colonne) e la scheda **Mesi** si riscrive con un riepilogo per mese ed esercizio. Il Log resta così corto (al massimo un mese e mezzo).
+- Non cambia nulla di quello che vedi: storico, record, ultime volte, Progressi, le formule di Esercizi e la scheda Giorni leggono anche l'Archivio. Le sessioni restano tutte in Sessioni. Una serie archiviata si corregge o si elimina dallo Storico come le altre (Mesi si ricalcola).
+- È ripetibile senza doppioni: se si interrompe a metà, il giro dopo riconosce le serie già archiviate dall'ID.
+- Dall'editor: **`anteprimaCondensazione`** mostra nel log cosa verrebbe spostato senza toccare il foglio; **`manutenzione`** la esegue subito.
+
+## File comuni alle tre app
+
+Nutrition Panel, Gym Tracker e Turboanalisi condividono alcuni file, **identici nei tre repository** (che stanno uno accanto all'altro, in `~/Projects`):
+
+| File | Cosa contiene |
+|---|---|
+| `comune.js` | Interfaccia: avvisi (toast), rotella dei pulsanti, pannello dal basso trascinabile, tastiera, date, salvataggio locale |
+| `apps-script/Comune.gs` | Backend: token, richieste POST, lock, lettura dei valori, backup settimanale, scheda Giorni |
+| `tests/fake-sheets.js`, `tests/e2e-base.cjs` | Fogli Google simulati e base delle prove nel browser |
+| `strumenti/comune.sh`, `strumenti/togli-funzioni.py` | Controllo delle copie e strumento di pulizia |
+
+Si cambiano in un repository e si ricopiano negli altri con `strumenti/comune.sh copia`; `strumenti/comune.sh` da solo controlla che siano uguali. Le funzioni che dipendono dall'app restano nel suo `app.js` / `Code.gs`.
+
+## Scheda Giorni (il collegamento con Turboanalisi)
+
+- Lo script tiene aggiornata la scheda **Giorni**: a ogni serie registrata, corretta o eliminata e a ogni fine allenamento ricalcola quel giorno; ogni mattina la ricostruisce per intero (così prende anche le modifiche fatte a mano nel Log). Se cambi attrezzo, lateralità o *Volume ×2* di un esercizio, la ricostruisce subito.
+- Le regole della palestra restano qui: serie allenanti senza riscaldamento, volume come la colonna Volume (peso corporeo a corpo libero, doppio con manubri e monolaterali), minuti da Inizio a Fine (senza fine, fino all'ultima serie). Il giorno è quello di inizio dell'allenamento e, come nelle altre app, **cambia alle 5 del mattino**: un allenamento iniziato all'una di notte conta per il giorno prima.
+- Turboanalisi legge solo Giorni, cercando le colonne per nome: i nomi delle colonne non vanno cambiati.
+
+## Test
+
+- `node tests/backend.test.js`: lo script su fogli simulati (serie, sessioni, scheda Giorni, condensazione, trigger).
+- `node tests/e2e.cjs [cartella-screenshot]`: l'app in Chromium collegata al vero Code.gs su fogli simulati, con la coda offline; con la cartella salva gli screenshot in tema chiaro e scuro.
+- La prova dell'integrazione con Nutrition e Turboanalisi sta nel repository health-app (`tests/integrazione.test.js`).
+- Playwright è installato una volta sola in `~/.local/lib/node_modules` (`NODE_PATH` in `~/.bashrc`); il browser è Brave se c'è, oppure quello in `CHROME`.
+
+Ad ogni rilascio incrementa `APP_VERSION` in `app.js` e `VERSION` in `sw.js`.
 
 ## Cosa sa fare lo script
 
@@ -101,7 +138,7 @@ Tutte le richieste sono POST con corpo JSON (`Content-Type: text/plain`, così i
 | `sessions` | `limit`, `offset` | Elenco delle sessioni dalla più recente, con serie, esercizi e volume |
 | `history` | `esercizio`, `limit`, `mono?` | Le sessioni di un esercizio, dalla più recente, con le loro serie (record e 1RM stimato li calcola l'app). Con `mono` solo le serie a un braccio/gamba (`true`) o a due (`false`) |
 | `stats` | `dal?` (yyyy-MM-dd, di default 26 settimane fa) | Tutte le serie (compatte: id, data, sessione, esercizio, carico, rip, tipo, mono, peso corporeo) e le sessioni da quella data, da Log e Archivio: servono ai Progressi |
-| `backup` | | Copia subito il foglio nella cartella dei backup (vedi `installaBackup`) |
+| `backup` | | Copia subito il foglio nella cartella dei backup (vedi `inizializza`) |
 | `saveExercise` | `vecchioNome?`, `esercizio: { nome, gruppo, attrezzo, passo, monoBi, note, secondari, nuovo }` | Crea o modifica un esercizio. Rinominandolo, il nome cambia anche in Programma, Log e Archivio |
 | `deleteExercise` | `nome` | Elimina un esercizio dal database (rifiuta se è ancora in un programma; le serie registrate restano) |
 | `saveProgram` | `programma`, `giorni: { 'Pull 1': [{ esercizio, serie, drop, ripMin, ripMax, recupero, note, mono }] }`, `descrizione?` | Sostituisce gli esercizi dei giorni indicati, nell'ordine della lista: copre aggiunte, modifiche, eliminazioni, riordino e spostamenti tra giorni. Un programma o un esercizio nuovo viene aggiunto da solo. Con la sola `descrizione` cambia la descrizione |

@@ -1,30 +1,18 @@
 // Gym Tracker - PWA collegata al foglio Google tramite Apps Script.
 // Nessuna dipendenza: lo stato vive in localStorage e nel foglio.
-
-const $ = (s, el = document) => el.querySelector(s);
-const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+import { $, $$, pausa, creaStore, pad, dateStr, parseDate, addDays, esc, toast, conRotella, setupSheetDrag, setupKeyboard } from './comune.js';
 
 /* ------------------------------------------------------------------ */
 /* Storage                                                             */
 /* ------------------------------------------------------------------ */
 
-const store = {
-  get(key, fallback) {
-    try {
-      const v = localStorage.getItem('gt:' + key);
-      return v === null ? fallback : JSON.parse(v);
-    } catch { return fallback; }
-  },
-  set(key, value) {
-    try { localStorage.setItem('gt:' + key, JSON.stringify(value)); } catch { /* quota o modalità privata */ }
-  },
-};
+const store = creaStore('gt:');
 
 /* ------------------------------------------------------------------ */
 /* Stato                                                               */
 /* ------------------------------------------------------------------ */
 
-const APP_VERSION = '2026-12-11.1';
+const APP_VERSION = '2026-12-11.2';
 const PASSO_DEF = 2.5;   // passo del carico se l'esercizio e il suo attrezzo non ne hanno uno
 const RECUPERO_DEF = 120;
 const BOOT_MAX_AGE = 10 * 60 * 1000; // ricarico il programma dal foglio se è più vecchio di 10 minuti
@@ -71,10 +59,7 @@ const state = {
 /* Utilità                                                             */
 /* ------------------------------------------------------------------ */
 
-function pad(n) { return String(n).padStart(2, '0'); }
-function dateStr(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
 function todayStr() { return dateStr(new Date()); }
-function parseDate(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
 function nowTime() { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 function norm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim(); }
 function uid() { return crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2); }
@@ -83,9 +68,6 @@ function fmtN(n) { return (Number(n) || 0).toLocaleString('it-IT', { maximumFrac
 /** Numero scritto dall'utente, anche con la virgola. */
 function numIn(v) { const n = Number(String(v ?? '').trim().replace(',', '.')); return isFinite(n) ? n : 0; }
 function rq(n) { return Math.round((n || 0) * 100) / 100; }
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
 function fmtSec(s) { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${pad(s % 60)}`; }
 /** Data relativa breve: oggi, ieri, 3 g fa, 27 nov. */
 function relDay(s) {
@@ -109,26 +91,6 @@ function prettyDate(s) {
   return parseDate(s).toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
-let toastTimer, toastFade;
-/** Nasconde l'avviso con una rapida dissolvenza. */
-function hideToast() {
-  const t = $('#toast');
-  clearTimeout(toastTimer);
-  if (t.hidden) return;
-  t.classList.add('out');
-  clearTimeout(toastFade);
-  toastFade = setTimeout(() => { t.hidden = true; t.classList.remove('out'); }, 250);
-}
-function toast(msg, action) {
-  const t = $('#toast');
-  clearTimeout(toastFade);
-  t.classList.remove('out');
-  t.innerHTML = esc(msg) + (action ? ` <button>${esc(action.label)}</button>` : '');
-  t.hidden = false;
-  if (action) $('button', t).onclick = () => { hideToast(); action.fn(); };
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(hideToast, action ? 5000 : 2800);
-}
 
 /* ------------------------------------------------------------------ */
 /* Dati del programma                                                  */
@@ -197,28 +159,8 @@ function saveBoot() { store.set('boot', state.boot); store.set('bootAt', state.b
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
-const pausa = ms => new Promise(r => { setTimeout(r, ms); });
 /** Aspetta che finiscano la lettura dal foglio e l'invio della coda già in corso. */
 async function attendi() { while (state.loading || state.syncing) await pausa(150); }
-
-/**
- * Pulsante che fa partire un aggiornamento: finché dura mostra una rotella e il testo "testo".
- * Resta così almeno mezzo secondo, perché si veda anche quando la risposta è immediata; altri tocchi non fanno nulla.
- */
-async function conRotella(btn, testo, fn) {
-  if (btn.classList.contains('busy')) return;
-  const prima = btn.textContent;
-  btn.classList.add('busy');
-  btn.setAttribute('aria-busy', 'true');
-  btn.textContent = testo;
-  try {
-    await Promise.all([fn(), pausa(500)]);
-  } finally {
-    btn.classList.remove('busy');
-    btn.removeAttribute('aria-busy');
-    btn.textContent = prima;
-  }
-}
 
 function configured() { return Boolean(state.cfg.url && state.cfg.token); }
 
@@ -1026,46 +968,6 @@ function closeSheet(fromPop = false) {
   $('#sheet').style.transform = $('#sheet').style.transition = '';
   $('#backdrop').style.opacity = $('#backdrop').style.transition = '';
   if (!fromPop && history.state && history.state.sheet) history.back();
-}
-
-/* Maniglia del pannello: trascinandola in basso il pannello segue il dito;
-   oltre un quarto dell'altezza (almeno 80 px) o con un gesto rapido si chiude, altrimenti torna su. */
-function setupSheetDrag() {
-  const sheet = $('#sheet'), grip = $('.sheet-grip', sheet), back = $('#backdrop');
-  let g = null;
-  const move = y => {
-    g.dy = Math.max(0, y - g.y0);
-    sheet.style.transform = g.dy ? `translateY(${g.dy}px)` : '';
-    back.style.opacity = String(Math.max(0, 1 - g.dy / g.h));
-  };
-  grip.addEventListener('pointerdown', e => {
-    if (e.button > 0) return;
-    e.preventDefault();
-    g = { y0: e.clientY, dy: 0, t0: performance.now(), h: sheet.offsetHeight || 1, id: e.pointerId };
-    try { grip.setPointerCapture(e.pointerId); } catch { /* niente */ }
-    sheet.style.transition = back.style.transition = 'none';
-  });
-  grip.addEventListener('pointermove', e => { if (g && e.pointerId === g.id) move(e.clientY); });
-  const end = e => {
-    if (!g || e.pointerId !== g.id) return;
-    const { dy, h, t0 } = g;
-    g = null;
-    const fast = dy > 30 && dy / Math.max(performance.now() - t0, 1) > 0.6;
-    if (e.type === 'pointerup' && (dy > Math.max(80, h * 0.25) || fast)) {
-      sheet.style.transition = 'transform .18s ease-in';
-      back.style.transition = 'opacity .18s ease-in';
-      sheet.style.transform = 'translateY(100%)';
-      back.style.opacity = '0';
-      setTimeout(() => closeSheet(), 180);
-    } else {
-      sheet.style.transition = 'transform .15s ease-out';
-      back.style.transition = 'opacity .15s ease-out';
-      sheet.style.transform = '';
-      back.style.opacity = '';
-    }
-  };
-  grip.addEventListener('pointerup', end);
-  grip.addEventListener('pointercancel', end);
 }
 
 /** Pannello di conferma. title e text sono già HTML (con esc dove serve). */
@@ -2512,7 +2414,6 @@ function statsSessions() {
 }
 
 function mondayOf(s) { const d = parseDate(s); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return dateStr(d); }
-function addDays(s, n) { const d = parseDate(s); d.setDate(d.getDate() + n); return dateStr(d); }
 
 function renderProgress() {
   if (!$('#pgBox')) $('#histBody').innerHTML = '<div id="pgBox"></div>';
@@ -2794,9 +2695,9 @@ function drawBackup() {
   if (!info) return;
   const b = state.boot && state.boot.impostazioni.backup;
   if (!state.boot) { info.textContent = 'Prima collega lo script.'; return; }
-  if (!b) { info.textContent = 'Serve la nuova versione dello script: segui i passi del README (funzione installaBackup).'; return; }
+  if (!b) { info.textContent = 'Serve la nuova versione dello script: segui i passi del README (funzione installaTrigger).'; return; }
   const q = b.quando ? b.quando.split(' ') : null;
-  info.innerHTML = `${b.automatico ? 'Automatico ogni lunedì notte.' : 'Automatico non attivo: esegui <b>installaBackup</b> dall\'editor dello script.'}
+  info.innerHTML = `${b.automatico ? 'Automatico ogni lunedì notte.' : 'Automatico non attivo: esegui <b>installaTrigger</b> dall\'editor dello script.'}
     Ultimo backup: <b>${q ? esc(prettyDate(q[0]).toLowerCase()) + (q[1] ? ' alle ' + esc(q[1]) : '') : 'mai'}</b>.
     Le copie (le ultime 8) sono nella cartella «Backup Scheda allenamento», accanto al foglio.`;
 }
@@ -2899,7 +2800,7 @@ function closeStale() {
 }
 
 function bind() {
-  setupSheetDrag();
+  setupSheetDrag(closeSheet);
   $('#backdrop').onclick = () => closeSheet();
   window.addEventListener('popstate', () => closeSheet(true));
   $$('.tabbar button').forEach(b => { b.onclick = () => switchView(b.dataset.view); });
@@ -2958,27 +2859,6 @@ function bind() {
     flush();
     if (Date.now() - state.bootAt > BOOT_MAX_AGE) loadBoot();
     else if (!editing()) render();
-  });
-}
-
-/* Tastiera: su Chrome Android la lascio sovrapporre all'app (API VirtualKeyboard)
-   invece di far ridimensionare la finestra, che causava un lampo e uno scatto. */
-function setupKeyboard() {
-  const vk = navigator.virtualKeyboard;
-  if (!vk) return;
-  try { vk.overlaysContent = true; } catch { return; }
-  document.documentElement.classList.add('vk');
-  const sync = () => {
-    const h = vk.boundingRect ? vk.boundingRect.height : 0;
-    document.documentElement.style.setProperty('--kb', h + 'px');
-  };
-  vk.addEventListener('geometrychange', sync);
-  sync();
-  // i campi stanno nel contenuto che scorre: li porto in vista sopra la tastiera
-  document.addEventListener('focusin', e => {
-    const el = e.target;
-    if (!el.matches || !el.matches('input, select, textarea') || el.closest('.sheet')) return;
-    setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 350);
   });
 }
 
